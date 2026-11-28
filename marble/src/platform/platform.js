@@ -3,7 +3,7 @@
  *   browser : 任意现代浏览器(开发/调试/网页版)
  *   wechat  : 微信小游戏 (wx)
  *   douyin  : 抖音小游戏 (tt)
- * 对上层暴露统一 API:canvas / 尺寸 / 触摸 / 存储 / 震动 / 音效播放 / 离屏画布。
+ * 对上层暴露统一 API:canvas / 尺寸 / 触摸 / 键盘 / 生命周期 / 热更新 / 分享截图 / 激励广告 / 排行榜 / 存储。
  */
 (function (root) {
   'use strict';
@@ -32,6 +32,10 @@
     return { w: w, h: h, dpr: Math.min(dpr, 2) };
   }
 
+  function isSidebarLaunch(opt) {
+    return !!(opt && (opt.launch_from === 'homepage' || opt.location === 'sidebar_card'));
+  }
+
   function create() {
     var name = detect();
     var isMinigame = name !== 'browser';
@@ -42,12 +46,20 @@
       canvas: null,
       cssW: 375, cssH: 667, dpr: 2,
       _resizeCbs: [],
-      _audioPool: {}
+      _hideCbs: [],
+      _showCbs: [],
+      _sidebarCbs: [],
+      _keyCbs: [],
+      _audioPool: {},
+      _rewardedAds: {},
+      _shareImg: '',
+      _shareProvider: null,
+      _sidebarRevisitPending: false
     };
 
     /* ---------- 画布与尺寸 ---------- */
     if (isMinigame) {
-      api.canvas = sys.createCanvas(); // 第一次调用 = 屏幕画布
+      api.canvas = sys.createCanvas();
     } else {
       api.canvas = document.getElementById('game');
     }
@@ -67,7 +79,7 @@
     api.applySize = applySize;
     api.onResize = function (cb) { api._resizeCbs.push(cb); };
 
-    /* 画布全屏:胶囊坐标直接对齐画布坐标系 */
+    /* 画布全屏:胶囊坐标对齐 */
     var statusBarH = 0;
     var capsuleY = 0;
     if (isMinigame) {
@@ -83,14 +95,31 @@
             api._mbRaw = 'mb=' + Math.round(mb.top) + '-' + Math.round(mb.bottom);
           }
         }
-        api.iconRowAdjCss = name === 'douyin' ? 21 : 0;   /* 抖音返回的矩形比实际画的高 ~20px,校正 */
+        api.iconRowAdjCss = name === 'douyin' ? 21 : 0;
       } catch (e) { }
     }
     api.statusBarH = statusBarH;
     api.safeTop = 0;
     api.capsuleY = capsuleY;
 
-    /* 抖音侧边栏复访(审核必接能力):引导用户将小游戏加入侧边栏 */
+    /* ---------- 抖音侧边栏复访 ---------- */
+    if (name === 'douyin' && sys.getLaunchOptionsSync) {
+      try {
+        if (isSidebarLaunch(sys.getLaunchOptionsSync())) {
+          api._sidebarRevisitPending = true;
+        }
+      } catch (e) { }
+    }
+
+    api.onSidebarRevisit = function (cb) {
+      if (!cb) return;
+      api._sidebarCbs.push(cb);
+      if (api._sidebarRevisitPending) {
+        api._sidebarRevisitPending = false;
+        cb();
+      }
+    };
+
     api.addToSidebar = function (cb) {
       if (name === 'douyin' && typeof tt !== 'undefined' && tt.navigateToScene) {
         try {
@@ -104,10 +133,68 @@
       }
       if (cb) cb(false);
     };
+
     api.createImage = function () {
       if (isMinigame && sys.createImage) return sys.createImage();
       return new Image();
     };
+
+    /* ---------- 前后台生命周期 & 音频打断恢复 ---------- */
+    function fireHide() {
+      for (var i = 0; i < api._hideCbs.length; i++) api._hideCbs[i]();
+    }
+    function fireShow(res) {
+      if (name === 'douyin' && isSidebarLaunch(res)) {
+        if (api._sidebarCbs.length > 0) {
+          for (var s = 0; s < api._sidebarCbs.length; s++) api._sidebarCbs[s]();
+        } else {
+          api._sidebarRevisitPending = true;
+        }
+      }
+      for (var i = 0; i < api._showCbs.length; i++) api._showCbs[i](res);
+    }
+
+    api.onLifecycle = function (onHide, onShow) {
+      if (onHide) api._hideCbs.push(onHide);
+      if (onShow) api._showCbs.push(onShow);
+    };
+
+    if (isMinigame) {
+      try { sys.onHide && sys.onHide(fireHide); } catch (e) { }
+      try { sys.onShow && sys.onShow(fireShow); } catch (e) { }
+      try { sys.onAudioInterruptionBegin && sys.onAudioInterruptionBegin(fireHide); } catch (e) { }
+      try { sys.onAudioInterruptionEnd && sys.onAudioInterruptionEnd(fireShow); } catch (e) { }
+    } else if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) fireHide();
+        else fireShow();
+      });
+      if (typeof window !== 'undefined') {
+        window.addEventListener('pagehide', fireHide);
+      }
+    }
+
+    /* ---------- 小游戏热更新提示 ---------- */
+    if (isMinigame && sys.getUpdateManager) {
+      try {
+        var um = sys.getUpdateManager();
+        if (um && um.onUpdateReady) {
+          um.onUpdateReady(function () {
+            if (sys.showModal) {
+              sys.showModal({
+                title: '版本更新',
+                content: '新版本已准备好，重启即可体验新内容',
+                success: function (res) {
+                  if (res && res.confirm && um.applyUpdate) um.applyUpdate();
+                }
+              });
+            } else if (um.applyUpdate) {
+              um.applyUpdate();
+            }
+          });
+        }
+      } catch (e) { }
+    }
 
     /* ---------- 触摸输入(统一为 CSS 像素坐标) ---------- */
     function normTouch(e) {
@@ -117,7 +204,7 @@
       return { x: x, y: y, id: t.identifier != null ? t.identifier : 0 };
     }
 
-    /* ---------- 分包加载(BGM 分包,build-minigames.js 构建时生成) ---------- */
+    /* ---------- 分包加载 ---------- */
     api.loadSubpackage = function (subName, cb) {
       if (!isMinigame || !sys.loadSubpackage) { if (cb) cb(true); return; }
       try {
@@ -150,9 +237,40 @@
         cvs.addEventListener('mouseup', function (e) { api._fire('up', { x: e.clientX, y: e.clientY, id: 0 }); });
       }
       document.addEventListener('touchmove', function (e) { e.preventDefault(); }, { passive: false });
+
+      /* 浏览器键盘快捷键: 空格/↑/回车蓄力发射, 1~5选档, P/Esc暂停, M静音 */
+      function emitKey(ev, isDown) {
+        var tag = ev.target && ev.target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+        var code = ev.code || '';
+        var key = ev.key || '';
+        var msg = null;
+        if (code === 'Space' || code === 'ArrowUp' || code === 'Enter' || key === ' ' || key === 'ArrowUp' || key === 'Enter') {
+          if (isDown && ev.repeat) return;
+          msg = { action: 'charge', down: isDown, code: code || key };
+          ev.preventDefault();
+        } else if (isDown && !ev.repeat) {
+          if (/^Digit[1-5]$/.test(code)) {
+            msg = { action: 'tier', index: parseInt(code.charAt(5), 10) - 1 };
+          } else if (key >= '1' && key <= '5') {
+            msg = { action: 'tier', index: parseInt(key, 10) - 1 };
+          } else if (code === 'KeyP' || code === 'Escape' || key === 'p' || key === 'P' || key === 'Escape') {
+            msg = { action: 'pause' };
+          } else if (code === 'KeyM' || key === 'm' || key === 'M') {
+            msg = { action: 'mute' };
+          }
+        }
+        if (msg) {
+          for (var ki = 0; ki < api._keyCbs.length; ki++) api._keyCbs[ki](msg);
+        }
+      }
+      window.addEventListener('keydown', function (e) { emitKey(e, true); });
+      window.addEventListener('keyup', function (e) { emitKey(e, false); });
     }
 
-    api.volume = 0.8;   // 主音量(小游戏端音效缩放,由 MG.audio.setVolume 同步)
+    api.onKey = function (cb) { if (cb) api._keyCbs.push(cb); };
+
+    api.volume = 0.8;
 
     api._handlers = { down: [], move: [], up: [] };
     api.onTouch = function (type, cb) { api._handlers[type].push(cb); };
@@ -190,7 +308,7 @@
       } catch (e) { /* ignore */ }
     };
 
-    /* ---------- 小游戏端音效播放(环形实例池,防高频连撞截断;浏览器端走 WebAudio) ---------- */
+    /* ---------- 小游戏端音效播放(环形实例池) ---------- */
     api.playSound = function (sndName, vol) {
       if (!isMinigame) return false;
       var master = api.volume != null ? api.volume : 0.8;
@@ -224,12 +342,12 @@
       } catch (e) { return false; }
     };
 
-    /* ---------- 背景音乐(小游戏端 InnerAudio;网页端用 <audio>) ---------- */
+    /* ---------- 背景音乐 ---------- */
     api.createInnerAudio = function () {
       try { return sys.createInnerAudioContext(); } catch (e) { return null; }
     };
 
-    /* ---------- 离屏画布(背景与精灵缓存用) ---------- */
+    /* ---------- 离屏画布 ---------- */
     api.createOffscreen = function (w, h) {
       var c;
       if (isMinigame) c = sys.createCanvas();
@@ -238,24 +356,172 @@
       return c;
     };
 
-    /* ---------- 分享(小游戏端) ---------- */
-    api.share = function (title) {
+    /* ---------- 分享、被动转发、朋友圈与 5:4 动态截图 ---------- */
+    api.captureShareCard = function () {
+      if (!isMinigame || !api.canvas || !api.canvas.toTempFilePathSync) return '';
+      try {
+        var cw = api.canvas.width || 750;
+        var ch = api.canvas.height || 1334;
+        var cropW = cw;
+        var cropH = Math.min(ch, Math.round(cw * 4 / 5));
+        var cropY = Math.max(0, Math.round((ch - cropH) * 0.42));
+        var path = api.canvas.toTempFilePathSync({
+          x: 0,
+          y: cropY,
+          width: cropW,
+          height: cropH,
+          destWidth: 500,
+          destHeight: 400,
+          fileType: 'jpg',
+          quality: 0.85
+        });
+        if (path) api._shareImg = path;
+        return api._shareImg || '';
+      } catch (e) {
+        return '';
+      }
+    };
+
+    api.share = function (title, imageUrl) {
+      var img = imageUrl || api._shareImg;
+      var payload = { title: title };
+      if (img) payload.imageUrl = img;
       try {
         if (name === 'wechat' && wx.shareAppMessage) {
-          wx.shareAppMessage({ title: title });
+          wx.shareAppMessage(payload);
           return true;
         }
         if (name === 'douyin' && tt.shareAppMessage) {
-          tt.shareAppMessage({ title: title });
+          tt.shareAppMessage(payload);
           return true;
         }
       } catch (e) { /* ignore */ }
       return false;
     };
 
+    api.setShareProvider = function (fn) {
+      api._shareProvider = fn;
+    };
+
     if (isMinigame) {
-      try { sys.showShareMenu && sys.showShareMenu({}); } catch (e) { }
+      try {
+        if (sys.showShareMenu) {
+          sys.showShareMenu({
+            withShareTicket: true,
+            menus: ['shareAppMessage', 'shareTimeline'],
+            fail: function () {
+              try { sys.showShareMenu({}); } catch (e2) { }
+            }
+          });
+        }
+      } catch (e) {
+        try { sys.showShareMenu && sys.showShareMenu({}); } catch (e2) { }
+      }
+      try {
+        if (sys.onShareAppMessage) {
+          sys.onShareAppMessage(function () {
+            var info = api._shareProvider ? api._shareProvider('app') : { title: '童年街机玻璃弹珠机，快来比比手气！' };
+            var res = { title: (info && info.title) || '弹弹弹珠吧' };
+            var img = (info && info.imageUrl) || api._shareImg;
+            if (img) res.imageUrl = img;
+            if (info && info.query) res.query = info.query;
+            return res;
+          });
+        }
+      } catch (e) { }
+      try {
+        if (name === 'wechat' && wx.onShareTimeline) {
+          wx.onShareTimeline(function () {
+            var info = api._shareProvider ? api._shareProvider('timeline') : { title: '我在「弹弹弹珠吧」怀旧中奖啦！' };
+            var res = { title: (info && info.title) || '弹弹弹珠吧' };
+            var img = (info && info.imageUrl) || api._shareImg;
+            if (img) res.imageUrl = img;
+            return res;
+          });
+        }
+      } catch (e) { }
     }
+
+    /* ---------- 激励视频广告位预留 ---------- */
+    api.hasRewardedAd = function (unitId) {
+      return !!(isMinigame && unitId && sys && sys.createRewardedVideoAd);
+    };
+
+    api.showRewardedAd = function (unitId, cb) {
+      if (!api.hasRewardedAd(unitId)) {
+        if (cb) cb(false);
+        return;
+      }
+      try {
+        var entry = api._rewardedAds[unitId];
+        if (!entry) {
+          var ad = sys.createRewardedVideoAd({ adUnitId: unitId });
+          entry = { ad: ad, cb: null };
+          ad.onClose(function (res) {
+            var fn = entry.cb;
+            entry.cb = null;
+            var ok = !res || res.isEnded !== false;
+            if (fn) fn(ok);
+          });
+          ad.onError(function () {
+            var fn = entry.cb;
+            entry.cb = null;
+            if (fn) fn(false);
+          });
+          api._rewardedAds[unitId] = entry;
+        }
+        entry.cb = cb || null;
+        var pShow = entry.ad.show();
+        if (pShow && pShow.catch) {
+          pShow.catch(function () {
+            entry.ad.load()
+              .then(function () { return entry.ad.show(); })
+              .catch(function () {
+                var fn = entry.cb;
+                entry.cb = null;
+                if (fn) fn(false);
+              });
+          });
+        }
+      } catch (e) {
+        if (cb) cb(false);
+      }
+    };
+
+    /* ---------- 微信云托管排行榜 & 开放数据域桥接 ---------- */
+    api.uploadScore = function (bestWin, totalPrizes) {
+      if (name !== 'wechat' || !wx.setUserCloudStorage) return;
+      try {
+        wx.setUserCloudStorage({
+          KVDataList: [
+            { key: 'best_win', value: String(bestWin | 0) },
+            { key: 'total_prizes', value: String(totalPrizes | 0) }
+          ]
+        });
+      } catch (e) { /* ignore */ }
+    };
+
+    api.postOpenData = function (msg) {
+      if (name !== 'wechat' || !wx.getOpenDataContext) return false;
+      try {
+        var odc = wx.getOpenDataContext();
+        if (odc && odc.postMessage) {
+          odc.postMessage(msg);
+          return true;
+        }
+      } catch (e) { /* ignore */ }
+      return false;
+    };
+
+    api.getSharedCanvas = function () {
+      if (name !== 'wechat' || !wx.getOpenDataContext) return null;
+      try {
+        var odc = wx.getOpenDataContext();
+        return odc ? odc.canvas : null;
+      } catch (e) {
+        return null;
+      }
+    };
 
     api.setPreferredFramesPerSecond = function (fps) {
       try {

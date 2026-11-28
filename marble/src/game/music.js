@@ -21,11 +21,13 @@
   var idx = 0;
   var cache = [];       /* 网页端:每首歌一个 <audio>,按需缓存 */
   var innerEl = null;   /* 小游戏端 InnerAudio */
+  var innerIdx = -1;    /* innerEl 当前装载的曲目;与 idx 相同则续播,不同才重设 src */
   var pkgState = {};    /* 小游戏端分包状态: undefined=未加载, 1=加载中, 2=就绪 */
   var pkgWaiters = {};
   var wantPlay = false;
   var started = false;
   var muted = false;
+  var suspended = false;
   var vol = 0.8;
   var OUT_VOL = 0.32;
   var failSkipCount = 0;
@@ -124,6 +126,12 @@
 
   function innerStop() {
     try { if (innerEl) { innerEl.stop(); } } catch (e) { }
+    innerIdx = -1;
+  }
+
+  /* 软暂停:保留播放进度。stop() 会把进度归零,所以暂停/前后台切换一律走这里 */
+  function innerPause() {
+    try { if (innerEl) { innerEl.pause(); } } catch (e) { }
   }
 
   function innerPlay() {
@@ -135,14 +143,21 @@
       if (!innerEl) return;
       innerEl.loop = true;
       innerEl.volume = vol * OUT_VOL;
+      if (innerIdx === targetIdx) {
+        /* 同一首:接着放,不重设 src(否则会回到开头) */
+        try { innerEl.play(); } catch (e) { }
+        return;
+      }
       innerStop();
       innerEl.src = SONGS[targetIdx].files[0];
+      innerIdx = targetIdx;
       try { innerEl.play(); } catch (e) { }
     });
   }
 
   function play() {
     wantPlay = true;
+    suspended = false;
     if (!started || muted) return;
     if (platform.isMinigame) innerPlay();
     else { webPauseAll(); webPlay(idx); }
@@ -150,8 +165,23 @@
 
   function pause() {
     wantPlay = false;
+    suspended = false;
     webPauseAll();
-    innerStop();
+    innerPause();
+  }
+
+  /* 前后台切换或激励广告期间临时挂起,不破坏 wantPlay 状态 */
+  function suspend() {
+    if (suspended) return;
+    suspended = true;
+    webPauseAll();
+    innerPause();
+  }
+
+  function resumeIfNeeded() {
+    if (!suspended) return;
+    suspended = false;
+    if (wantPlay && started && !muted) play();
   }
 
   /* 首次用户手势后调用:先加载当前曲目所在分包即刻出声,再静默预载另一分包 */
@@ -175,7 +205,7 @@
     muted = !!m;
     if (muted) {
       webPauseAll();
-      innerStop();
+      innerPause();
     } else if (wantPlay && started) {
       play();
     }
@@ -206,6 +236,8 @@
     next: next,
     play: play,
     pause: pause,
+    suspend: suspend,
+    resumeIfNeeded: resumeIfNeeded,
     unlock: unlock,
     setMuted: setMuted
   };

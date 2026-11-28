@@ -75,6 +75,20 @@
       bonusScore: 0        // 已由弹珠库经济取代
     },
 
+    /* 激励视频广告与主题解锁定价 */
+    ads: {
+      wxUnitId: '',        // 开通微信流量主后填入激励视频广告位 ID
+      dyUnitId: '',        // 开通抖音流量主后填入激励视频广告位 ID
+      reviveBalls: 12      // 结算续局赠送弹珠数
+    },
+    themeCost: 3,          // 每套高级主题需要消耗的礼品卡数
+    themeMeta: [
+      { id: 'min', name: '极简', cost: 0 },
+      { id: 'arcade', name: '复古街机', cost: 0 },
+      { id: 'neon', name: '霓虹夜市', cost: 3 },
+      { id: 'mint', name: '薄荷汽水', cost: 3 }
+    ],
+
     colors: {},
     themeName: 'min',
 
@@ -135,14 +149,71 @@
         pillDis: 'rgba(120,90,50,0.35)', pillDisText: 'rgba(107,68,9,0.5)',
         pow1: '#7ec850', pow2: '#ffb84d', pow3: '#ff5c47',
         pulseColor: '#ffd166', pulseRing: 'rgba(255,255,255,'
+      },
+      neon: {
+        /* 机台(霓虹夜市) */
+        cabYellow: '#14172b', cabYellowHi: '#1c203b', cabYellowLo: '#0d0f1d',
+        frame: '#00e5ff', panelText: '#eaf6ff',
+        fieldTop: '#161b33', fieldBot: '#0f1326',
+        star: 'rgba(0,229,255,0.75)', glassShine: 'rgba(0,229,255,0.22)',
+        ledRed: '#ff3d8b', ledGreen: '#00e5ff', ledDim: 'rgba(255,255,255,0.10)',
+        segBg: '#090b14', segFrame: 'rgba(0,229,255,0.35)', segRed: '#ff4791',
+        pegBody: '#272d52', pegRim: 'rgba(0,229,255,0.45)', pegFlash: '#00e5ff',
+        bumperRing: 'rgba(0,229,255,0.6)',
+        rail: '#0c0e1c', railHi: '#1d223d', holeDark: '#060710', holeLit: '#ff3d8b',
+        marbleTints: ['#00e5ff', '#ff5ea8', '#8aff80', '#ffd84d', '#b88cff', '#ff8c42'],
+        text: '#eaf6ff', cream: '#1c213d', dim: '#8b96bd', gold: '#ffd84d', red: '#ff3d8b',
+        /* 主题差异件 */
+        laneArrow: 'rgba(0,229,255,0.42)', laneSlot: 'rgba(0,0,0,0.35)',
+        laneEdge: '#28305a', capDot: '#00e5ff',
+        trackMain: '#28305a', trackHi: 'rgba(0,229,255,0.65)',
+        dividerLine: 'rgba(0,229,255,0.35)', capFill: '#1c213d', capStroke: '#00e5ff',
+        holeStroke: 'rgba(0,229,255,0.30)',
+        ledLabel: 'rgba(0,229,255,0.65)', finePrint: 'rgba(190,205,240,0.55)',
+        barTrack: 'rgba(255,255,255,0.08)',
+        goBg: '#ff3d8b', goPress: '#d4276e', goRing: '#00e5ff',
+        selBg: '#ff3d8b', selSub: 'rgba(255,255,255,0.85)',
+        pillBg: '#202647', pillLine: 'rgba(0,229,255,0.3)', pillText: '#eaf6ff',
+        pillDis: 'rgba(255,255,255,0.06)', pillDisText: 'rgba(255,255,255,0.28)',
+        pow1: '#566494', pow2: '#00e5ff', pow3: '#ff3d8b',
+        pulseColor: '#00e5ff', pulseRing: 'rgba(0,229,255,'
+      },
+      mint: {
+        /* 机台(薄荷汽水) */
+        cabYellow: '#dff5ec', cabYellowHi: '#eefbf5', cabYellowLo: '#c5eadc',
+        frame: '#ffffff', panelText: '#235243',
+        fieldTop: '#e7f8f1', fieldBot: '#d3f0e5',
+        star: 'rgba(255,255,255,0.85)', glassShine: 'rgba(255,255,255,0.38)',
+        ledRed: '#ff6b6b', ledGreen: '#2ec492', ledDim: 'rgba(35,82,67,0.12)',
+        segBg: '#163027', segFrame: 'rgba(255,255,255,0.12)', segRed: '#ff7070',
+        pegBody: '#ffffff', pegRim: 'rgba(46,196,146,0.28)', pegFlash: '#ffffff',
+        bumperRing: 'rgba(46,196,146,0.35)',
+        rail: '#244b3e', railHi: '#326655', holeDark: '#102920', holeLit: '#ff6b6b',
+        marbleTints: ['#5ec8f2', '#ff8da1', '#67db9d', '#ffd166', '#b89cff', '#ff9666'],
+        text: '#235243', cream: '#ffffff', dim: '#639182', gold: '#ffd166', red: '#ff6b6b',
+        /* 主题差异件 */
+        laneArrow: 'rgba(35,82,67,0.20)', laneSlot: 'rgba(35,82,67,0.06)',
+        laneEdge: '#a8dec9', capDot: '#82cfb2',
+        trackMain: '#b5e3d1', trackHi: 'rgba(255,255,255,0.9)',
+        dividerLine: 'rgba(255,255,255,0.4)', capFill: '#ffffff', capStroke: 'rgba(46,196,146,0.32)',
+        holeStroke: 'rgba(255,255,255,0.2)',
+        ledLabel: 'rgba(180,255,228,0.55)', finePrint: 'rgba(35,82,67,0.58)',
+        barTrack: 'rgba(35,82,67,0.09)',
+        goBg: '#ff6b6b', goPress: '#e35555', goRing: null,
+        selBg: '#255c4a', selSub: 'rgba(255,255,255,0.78)',
+        pillBg: '#ffffff', pillLine: 'rgba(46,196,146,0.24)', pillText: '#235243',
+        pillDis: 'rgba(35,82,67,0.06)', pillDisText: 'rgba(35,82,67,0.3)',
+        pow1: '#9ed2be', pow2: '#2ec492', pow3: '#ff6b6b',
+        pulseColor: '#ffffff', pulseRing: 'rgba(46,196,146,'
       }
     },
 
     setTheme: function (name) {
-      var p = this.palettes[name] || this.palettes.min;
+      var ok = this.palettes[name] ? name : 'min';
+      var p = this.palettes[ok];
       var c = this.colors;
       for (var k in p) c[k] = p[k];
-      this.themeName = (name === 'arcade') ? 'arcade' : 'min';
+      this.themeName = ok;
     }
   };
 

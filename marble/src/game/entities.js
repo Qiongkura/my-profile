@@ -12,6 +12,8 @@
     this.vy = vy;
     this.r = CFG.ballR;
     this.skin = skin || 0;
+    this.style = null;
+    this.spin = 0;
     this.bet = 1;
     this.mult = 2;
     this.dead = false;

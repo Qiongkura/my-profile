@@ -89,6 +89,10 @@
       case 'click':
         tone({ f: 660, f2: 500, dur: 0.05, type: 'square', vol: 0.16 });
         break;
+      case 'star':
+        tone({ f: 880, dur: 0.09, type: 'triangle', vol: 0.22 });
+        tone({ f: 1320, dur: 0.12, type: 'triangle', vol: 0.20, delay: 0.07 });
+        break;
       case 'over':
         tone({ f: 392, dur: 0.2, type: 'sine', vol: 0.3 });
         tone({ f: 311, dur: 0.2, type: 'sine', vol: 0.3, delay: 0.17 });

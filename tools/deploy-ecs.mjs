@@ -133,11 +133,14 @@ function syncGroup(label, baseLocalDir, files, remoteDir) {
   console.log(`↑ [${label}] 同步 ${changed.length} 个变更文件 → ${HOST}:${remoteDir}`);
   for (const f of changed) console.log(`    ${f}`);
 
-  const tmpTar = path.join(os.tmpdir(), `qk-deploy-${Date.now()}-${Math.random().toString(16).slice(2)}.tar.gz`);
+  const tmpName = `qk-deploy-${Date.now()}-${Math.random().toString(16).slice(2)}.tar.gz`;
+  const tmpTar = path.join(os.tmpdir(), tmpName);
   const listFile = `${tmpTar}.list`;
   try {
     fs.writeFileSync(listFile, changed.join('\n') + '\n', 'utf8');
-    execFileSync('tar', ['-czf', tmpTar, '-C', baseLocalDir, '-T', listFile]);
+    // 用相对文件名 + cwd=临时目录调用 tar：GNU tar（Git Bash/WSL）会把 "C:\..." 的盘符当成远程主机
+    // （host:path 语法），报 "Cannot connect to C:"；相对文件名没有冒号，Windows 自带 bsdtar 也兼容。
+    execFileSync('tar', ['-czf', tmpName, '-C', baseLocalDir, '-T', listFile], { cwd: os.tmpdir() });
     const tarBytes = fs.readFileSync(tmpTar);
     const res = spawnSync(
       'ssh',

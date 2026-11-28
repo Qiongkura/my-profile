@@ -125,9 +125,9 @@
       { x1: laneX0, y1: L.laneTop, x2: laneX0, y2: laneFloorY, half: 8, e: 0.05, kind: 'wall' },
       { x1: fieldX0, y1: floorY, x2: W - 15, y2: floorY, half: 8, e: 0.2, kind: 'wall' }
     ];
-    var arcTL = arcSegs(cornerL.cx, cornerL.cy, R, -Math.PI / 2, -Math.PI, 6);
+    var arcTL = arcSegs(cornerL.cx, cornerL.cy, R, -Math.PI / 2, -Math.PI, 12);
     arcTL.forEach(function (sg) { sg.e = 0.45; sg.kind = 'wall'; });
-    var arcTR = arcSegs(cornerR2.cx, cornerR2.cy, R, 0, -Math.PI / 2, 6);
+    var arcTR = arcSegs(cornerR2.cx, cornerR2.cy, R, 0, -Math.PI / 2, 12);
     for (var a1 = 0; a1 < arcTL.length; a1++) walls.push(arcTL[a1]);
     for (var a2 = 0; a2 < arcTR.length; a2++) walls.push(arcTR[a2]);
 

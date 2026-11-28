@@ -94,71 +94,231 @@
     ctx.restore();
   }
 
-  /* 原始矢量弹珠绘制 */
-  function drawMarbleRaw(ctx, x, y, r, color) {
+  /* 弹珠内部纹路(可独立旋转,供滚动动画使用;也可被 drawMarbleRaw 直接调用) */
+  function drawMarblePattern(ctx, x, y, r, color, style) {
+    var pat = (style && style.pattern) || 'classic';
+    var acc = (style && style.accent) || '#ffffff';
+    if (pat === 'cateye') {
+      ctx.beginPath();
+      ctx.ellipse(x, y, r * 0.24, r * 0.7, -0.45, 0, U.TAU);
+      ctx.fillStyle = rgba(acc, 0.85);
+      ctx.fill();
+    } else if (pat === 'swirl') {
+      ctx.strokeStyle = rgba(acc, 0.85);
+      ctx.lineWidth = Math.max(1.8, r * 0.18);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(x - r * 0.14, y - r * 0.05, r * 0.42, -0.8, 1.4);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x + r * 0.16, y + r * 0.1, r * 0.36, 2.2, 4.4);
+      ctx.stroke();
+    } else if (pat === 'sparkle') {
+      ctx.fillStyle = acc;
+      var pts = [[-0.25, 0.18, 0.12], [0.22, -0.15, 0.1], [0.05, 0.32, 0.09]];
+      for (var si = 0; si < pts.length; si++) {
+        ctx.beginPath();
+        ctx.arc(x + r * pts[si][0], y + r * pts[si][1], Math.max(1.2, r * pts[si][2]), 0, U.TAU);
+        ctx.fill();
+      }
+    } else if (pat === 'ceramic') {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = Math.max(1.6, r * 0.16);
+      ctx.beginPath();
+      ctx.arc(x, y, r * 0.56, 0.2, Math.PI * 1.45);
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(x + r * 0.22, y - r * 0.2, Math.max(1.5, r * 0.12), 0, U.TAU);
+      ctx.fill();
+    } else if (pat === 'prism') {
+      ctx.fillStyle = 'rgba(255,255,255,0.42)';
+      ctx.beginPath();
+      ctx.moveTo(x - r * 0.45, y);
+      ctx.lineTo(x, y - r * 0.55);
+      ctx.lineTo(x + r * 0.45, y);
+      ctx.lineTo(x, y + r * 0.45);
+      ctx.closePath();
+      ctx.fill();
+    } else if (pat === 'metallic') {
+      ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(x, y, r * 0.65, -2.5, -0.5);
+      ctx.stroke();
+    } else {
+      /* classic:中心实心色块,滚动时可见位移 */
+      ctx.beginPath();
+      ctx.arc(x + r * 0.12, y + r * 0.14, r * 0.4, 0, U.TAU);
+      ctx.fillStyle = rgba(color, 0.72);
+      ctx.fill();
+    }
+  }
+
+  /* 原始矢量弹珠绘制(支持猫眼/流光/星尘/青花瓷/金属/幻彩纹路)
+   * withPattern=false 时只画球体与高光(不含内部纹路),供滚动时"球皮固定、纹路旋转"分层使用 */
+  /* 原始矢量弹珠绘制
+   * layer 参数决定烘焙哪些部件,避免分层绘制时重复叠画:
+   *   'full'  整球(默认):底影 + 球皮 + 内芯 + 描边 + 暗角 + 高光
+   *   'shell' 仅底影 + 球皮 + 内芯(动态球用:外圈与高光由 gloss 层补)
+   *   'gloss' 仅描边 + 暗角 + 主副高光(与颜色无关,可按半径共享缓存)
+   */
+  function drawMarbleRaw(ctx, x, y, r, color, style, layer) {
+    var pat = (style && style.pattern) || 'classic';
+    var acc = (style && style.accent) || '#ffffff';
+    var L = layer || 'full';
+    var wantBody = (L === 'full' || L === 'shell');
+    var wantGloss = (L === 'full' || L === 'gloss');
     ctx.save();
-    ctx.beginPath();
-    ctx.ellipse(x + 2, y + 3.5, r * 0.98, r * 0.82, 0, 0, U.TAU);
-    ctx.fillStyle = 'rgba(96,58,14,0.25)';
-    ctx.fill();
-    var g = ctx.createRadialGradient(x - r * 0.32, y - r * 0.38, r * 0.08, x, y, r);
-    g.addColorStop(0, '#ffffff');
-    g.addColorStop(0.42, rgba(color, 0.96));
-    g.addColorStop(0.85, rgba(color, 0.9));
-    g.addColorStop(1, 'rgba(255,255,255,0.75)');
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, U.TAU);
-    ctx.fillStyle = g;
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(x + r * 0.12, y + r * 0.14, r * 0.4, 0, U.TAU);
-    ctx.fillStyle = rgba(color, 0.72);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(112,74,26,0.6)';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, U.TAU);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(x - r * 0.36, y - r * 0.42, r * 0.24, 0, U.TAU);
-    ctx.fillStyle = 'rgba(255,255,255,0.95)';
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(x + r * 0.3, y + r * 0.42, r * 0.1, 0, U.TAU);
-    ctx.fillStyle = 'rgba(255,255,255,0.6)';
-    ctx.fill();
+
+    if (wantBody) {
+      ctx.beginPath();
+      ctx.ellipse(x + 2, y + 3.5, r * 0.98, r * 0.82, 0, 0, U.TAU);
+      ctx.fillStyle = 'rgba(96,58,14,0.25)';
+      ctx.fill();
+
+      var g = ctx.createRadialGradient(x - r * 0.32, y - r * 0.38, r * 0.08, x, y, r);
+      if (pat === 'metallic') {
+        g.addColorStop(0, '#ffffff');
+        g.addColorStop(0.35, '#dce4ec');
+        g.addColorStop(0.78, color);
+        g.addColorStop(1, '#4f5a66');
+      } else if (pat === 'ceramic') {
+        g.addColorStop(0, '#ffffff');
+        g.addColorStop(0.55, '#f4f7fc');
+        g.addColorStop(0.9, '#dce5f5');
+        g.addColorStop(1, '#bccbe3');
+      } else if (pat === 'prism') {
+        g.addColorStop(0, '#ffffff');
+        g.addColorStop(0.4, rgba(color, 0.94));
+        g.addColorStop(0.84, rgba(acc, 0.9));
+        g.addColorStop(1, 'rgba(255,255,255,0.8)');
+      } else {
+        g.addColorStop(0, '#ffffff');
+        g.addColorStop(0.42, rgba(color, 0.96));
+        g.addColorStop(0.85, rgba(color, 0.9));
+        g.addColorStop(1, 'rgba(255,255,255,0.75)');
+      }
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, U.TAU);
+      ctx.fillStyle = g;
+      ctx.fill();
+
+      /* 静态整球才把内芯烘进来;动态球的纹路每帧旋转重画 */
+      if (L === 'full') drawMarblePattern(ctx, x, y, r, color, style);
+    }
+
+    if (wantGloss) {
+      ctx.strokeStyle = pat === 'metallic' ? 'rgba(60,72,86,0.72)' : 'rgba(112,74,26,0.6)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, U.TAU);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x - r * 0.36, y - r * 0.42, r * 0.24, 0, U.TAU);
+      ctx.fillStyle = 'rgba(255,255,255,0.95)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(x + r * 0.3, y + r * 0.42, r * 0.1, 0, U.TAU);
+      ctx.fillStyle = 'rgba(255,255,255,0.6)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, U.TAU);
+      var rim = ctx.createRadialGradient(x, y, r * 0.72, x, y, r);
+      rim.addColorStop(0, 'rgba(0,0,0,0)');
+      rim.addColorStop(1, 'rgba(60,38,10,0.16)');
+      ctx.fillStyle = rim;
+      ctx.fill();
+    }
     ctx.restore();
   }
 
-  /* 玻璃弹珠(优先走离屏精灵缓存,免每帧 createRadialGradient) */
-  function drawMarble(ctx, x, y, r, color, game) {
-    if (game && game.platform && game.platform.createOffscreen) {
-      var s = game.view.scale * game.platform.dpr;
-      var key = color + '|' + Math.round(r * 10) + '|' + Math.round(s * 100);
-      var sp = _marbleCache[key];
-      if (!sp) {
-        try {
-          if (_marbleCacheCount > 48) { _marbleCache = {}; _marbleCacheCount = 0; }
-          var pad = 6;
-          var lw = r * 2 + pad * 2;
-          var lh = r * 2 + pad * 2;
-          var pw = Math.max(8, Math.ceil(lw * s));
-          var ph = Math.max(8, Math.ceil(lh * s));
-          var cvs = game.platform.createOffscreen(pw, ph);
-          var sctx = cvs.getContext('2d');
-          sctx.setTransform(s, 0, 0, s, 0, 0);
-          drawMarbleRaw(sctx, r + pad, r + pad, r, color);
-          sp = { cvs: cvs, ox: r + pad, oy: r + pad, w: pw / s, h: ph / s };
-          _marbleCache[key] = sp;
-          _marbleCacheCount++;
-        } catch (e) { sp = null; }
+  /* 玻璃弹珠绘制
+   * 两条路径,按是否需要滚动区分:
+   *
+   * 【静态快路径】spin == null(托盘、图鉴页等不动弹珠)
+   *   整球(底影+球皮+内芯+描边+暗角+高光)烘成一张精灵,每帧 1 次 drawImage 返回。
+   *   零 clip、零渐变、零路径——静态球开销归零。
+   *
+   * 【动态三层路径】spin 为数值(场内运动弹珠、菜单装饰球)
+   *   1. shell 精灵:底影 + 球体径向渐变(按颜色/图案缓存)
+   *   2. 内芯:save + translate + rotate(spin) + drawMarblePattern
+   *      7 种纹路最大外径 0.70r,留 30% 裕度,故不需要 arc+clip
+   *      (移动端圆形裁剪开销显著,这是省下的主要部分)
+   *   3. gloss 精灵:描边 + 暗角 + 主副高光,与颜色无关,按半径共享缓存
+   *      高光固定不转 = 光源方向不变,这是玻璃球滚动的关键观感
+   *
+   * 无离屏画布时退回 drawMarbleRaw 单次绘制,纹路按 spin 就地旋转。 */
+  function marbleSprite(game, r, color, style, layer) {
+    var plat = game && game.platform;
+    if (!plat || !plat.createOffscreen) return null;
+    var pat = (style && style.pattern) || 'classic';
+    var acc = (style && style.accent) || '#ffffff';
+    var s = game.view.scale * plat.dpr;
+    var sizeKey = Math.round(r * 10) + '|' + Math.round(s * 100);
+    /* gloss 层与颜色无关,按半径共享;shell/full 需带上颜色与图案 */
+    var key = layer === 'gloss'
+      ? ('G|' + sizeKey + (pat === 'metallic' ? '|m' : ''))
+      : (layer + '|' + color + '|' + pat + '|' + acc + '|' + sizeKey);
+    var sp = _marbleCache[key];
+    if (sp) return sp;
+    try {
+      if (_marbleCacheCount > 64) { _marbleCache = {}; _marbleCacheCount = 0; }
+      var pad = 6;
+      var lw = r * 2 + pad * 2;
+      var pw = Math.max(8, Math.ceil(lw * s));
+      var ph = Math.max(8, Math.ceil(lw * s));
+      var cvs = plat.createOffscreen(pw, ph);
+      var sctx = cvs.getContext('2d');
+      sctx.setTransform(s, 0, 0, s, 0, 0);
+      drawMarbleRaw(sctx, r + pad, r + pad, r, color, style, layer);
+      sp = { cvs: cvs, ox: r + pad, oy: r + pad, w: pw / s, h: ph / s };
+      _marbleCache[key] = sp;
+      _marbleCacheCount++;
+      return sp;
+    } catch (e) { return null; }
+  }
+
+  function drawMarble(ctx, x, y, r, color, game, spin, style) {
+    /* ---- 静态快路径 ---- */
+    /* 判据用 spin == null 而非 spin === 0:运动球的 spin 对整圈取模后可能恰好
+       落到 0,若同时按 0 判定,该帧会跳回未旋转的整球精灵,出现可见闪烁。 */
+    if (spin == null) {
+      var full = marbleSprite(game, r, color, style, 'full');
+      if (full) {
+        ctx.drawImage(full.cvs, x - full.ox, y - full.oy, full.w, full.h);
+      } else {
+        drawMarbleRaw(ctx, x, y, r, color, style, 'full');
       }
-      if (sp) {
-        ctx.drawImage(sp.cvs, x - sp.ox, y - sp.oy, sp.w, sp.h);
-        return;
-      }
+      return;
     }
-    drawMarbleRaw(ctx, x, y, r, color);
+
+    /* ---- 动态三层路径 ---- */
+    var shell = marbleSprite(game, r, color, style, 'shell');
+    if (!shell) {
+      /* 无离屏能力:单次绘制,纹路就地旋转(几何不越界,无需裁剪) */
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(spin);
+      ctx.translate(-x, -y);
+      drawMarbleRaw(ctx, x, y, r, color, style, 'full');
+      ctx.restore();
+      return;
+    }
+    ctx.drawImage(shell.cvs, x - shell.ox, y - shell.oy, shell.w, shell.h);
+
+    /* 内芯:纹路最大外径 0.70r,不会越界,省掉 clip */
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(spin);
+    drawMarblePattern(ctx, 0, 0, r, color, style);
+    ctx.restore();
+
+    /* 高光与暗角:整层贴图(缓存共享) */
+    var gloss = marbleSprite(game, r, color, style, 'gloss');
+    if (gloss) {
+      ctx.drawImage(gloss.cvs, x - gloss.ox, y - gloss.oy, gloss.w, gloss.h);
+    }
   }
 
   /* 五角星贴纸 */
@@ -409,15 +569,37 @@
     ctx.fillStyle = 'rgba(30,26,20,0.55)';
     ctx.fillRect(0, top, W, bottom - top);
 
-    /* 弹跳装饰玻璃珠 */
-    var tints = C.marbleTints;
-    for (var i = 0; i < 5; i++) {
-      var mx = W * (0.13 + 0.18 * i);
-      var my = bottom - 160 - Math.abs(Math.sin(t * 1.8 + i * 1.3)) * 110;
-      ctx.save();
-      ctx.globalAlpha = 0.95;
-      drawMarble(ctx, mx, my, 13 + (i % 3) * 4, tints[i % tints.length], game);
-      ctx.restore();
+    /* 按钮块位置(先算,装饰球要用它定位)
+       旧写法按屏高比例下移(top + 内容高*0.14),屏越高留白越大,按钮堆在上半部。
+       改为在「顶栏下缘」与「统计行上缘」之间取中位,中位偏移上限 150px:
+       小屏接近居中,大屏适度下移,不会推到屏幕中线附近。 */
+    var blockH = 256 + 56;                  /* 按钮块总高(最后一行底缘) */
+    var statsY = bottom - 166;              /* 统计行基线 */
+    var availTop = top + 60;
+    var availBot = statsY - 46;
+    var centerOffset = Math.max(0, (availBot - availTop - blockH) / 2);
+    var by0 = availTop + Math.min(centerOffset, 150);
+    by0 = Math.max(by0, top + 24);
+
+    /* 弹跳装饰玻璃珠:散布在按钮块下缘与统计行之间的空隙里,
+       让大屏多出来的空间由装饰填充,而不是留一片空地。
+       空隙不足 50px 的小屏直接不画,避免装饰球叠到统计文字上。 */
+    var bandBot = statsY - 54;
+    var bandTop = by0 + blockH + 18;
+    var bandH = bandBot - bandTop;
+    if (bandH >= 50) {
+      var tints = C.marbleTints;
+      for (var i = 0; i < 5; i++) {
+        var mx = W * (0.13 + 0.18 * i);
+        var bob = Math.abs(Math.sin(t * 1.8 + i * 1.3));
+        var my = bandBot - bob * Math.min(110, bandH * 0.62);
+        var mStyle = MG.collection ? MG.collection.getBallAppearance(i, tints) : null;
+        var mColor = mStyle ? mStyle.color : tints[i % tints.length];
+        ctx.save();
+        ctx.globalAlpha = 0.95;
+        drawMarble(ctx, mx, my, 13 + (i % 3) * 4, mColor, game, (t * 1.2 + i) % U.TAU, mStyle);
+        ctx.restore();
+      }
     }
 
     ctx.textAlign = 'center';
@@ -425,13 +607,17 @@
 
     if (decoOnly) return;
 
-    var bw = 400, bh = 88, bx = W / 2 - bw / 2;
-    var by0 = Math.min(top + (bottom - top) * 0.20, bottom - 556);
-    by0 = Math.max(by0, top + 24);
-    button(game, bx, by0, bw, bh, '开始游戏', game._onStartGame, { primary: true, size: 38 });
-    button(game, bx, by0 + 116, bw, bh, '玩法说明', game._onOpenHelp, { size: 32 });
-    button(game, bx, by0 + 232, bw, bh * 0.72, game.muted ? '声音:关' : '声音:开', game._onToggleMute, { size: 26 });
-    button(game, bx, by0 + 232 + bh * 0.72 + 16, bw, bh * 0.62, '机台风格 · ' + game.themeLabel(), game._onToggleTheme, { size: 24, bold: false });
+    var bw = 420, bh = 84, bx = W / 2 - bw / 2;
+    var hw = 202, gapX = 16;
+    /* by0 已在上方(装饰球之前)算好 */
+    button(game, bx, by0, bw, bh, '开始游戏', game._onStartGame, { primary: true, size: 36 });
+    button(game, bx, by0 + 102, hw, 68, '玩法说明', game._onOpenHelp, { size: 28 });
+    var colCount = MG.collection ? MG.collection.unlockedCount() : 0;
+    button(game, bx + hw + gapX, by0 + 102, hw, 68, '图鉴 · ' + colCount + '/12', game._onOpenCollection, { size: 26 });
+    var rankLabel = game.platform.name === 'wechat' ? '好友排行' : '生涯战绩';
+    button(game, bx, by0 + 184, hw, 58, rankLabel, game._onOpenRank, { size: 24 });
+    button(game, bx + hw + gapX, by0 + 184, hw, 58, game.muted ? '声音:关' : '声音:开', game._onToggleMute, { size: 24 });
+    button(game, bx, by0 + 256, bw, 56, '机台风格 · ' + game.themeLabel(), game._onToggleTheme, { size: 23, bold: false });
 
     ctx.textAlign = 'center';
     font(ctx, 21, false);
@@ -520,7 +706,232 @@
     }
 
     var bw = 300, bh = 74;
-    button(game, W / 2 - bw / 2, cy + ch - bh - 30, bw, bh, '返回', game._onCloseHelp, { primary: true, size: 30 });
+    button(game, W / 2 - bw / 2, cy + ch - bh - 30, bw, bh, '返回', game._onCloseSubmenu, { primary: true, size: 30 });
+  }
+
+  /* ---------- 图鉴 · 装扮 ---------- */
+
+  function renderCollection(game) {
+    var ctx = game.ctx;
+    var W = game.view.W, H = game.view.H;
+    var col = MG.collection;
+    if (!col) return;
+
+    ctx.fillStyle = 'rgba(25,22,18,0.62)';
+    ctx.fillRect(0, 0, W, H);
+
+    var cw = 680, ch = Math.min(H - 100, 860);
+    var cx = W / 2 - cw / 2, cy = H / 2 - ch / 2;
+    card(ctx, cx, cy, cw, ch, 30);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    font(ctx, 32);
+    ctx.fillStyle = INK;
+    ctx.fillText('图鉴 · 装扮', cx + 32, cy + 44);
+
+    font(ctx, 19, false);
+    ctx.fillStyle = SUB;
+    ctx.fillText('已收集 ' + col.unlockedCount() + '/12   ·   礼品卡 ×' + game.giftCardsTotal, cx + 32, cy + 78);
+
+    var equipId = col.getEquippedId();
+    var isAuto = equipId === 'auto';
+    button(game, cx + cw - 166, cy + 28, 134, 42, isAuto ? '随机彩珠 ✓' : '切回随机', game._onEquipAuto, { primary: isAuto, size: 19 });
+
+    /* 12 款玻璃珠网格 (3列 × 4行) */
+    var items = col.items();
+    var cols = 3, cellW = 196, cellH = 88, gx = 14, gy = 10;
+    var gridX = cx + (cw - (cols * cellW + (cols - 1) * gx)) / 2;
+    var gridY = cy + 106;
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      var r = Math.floor(i / cols), c = i % cols;
+      var ix = gridX + c * (cellW + gx);
+      var iy = gridY + r * (cellH + gy);
+      var owned = col.getOwnedCount(it.id);
+      var equipped = equipId === it.id;
+
+      rr(ctx, ix, iy, cellW, cellH, 14);
+      ctx.fillStyle = equipped ? '#fff3ef' : (owned > 0 ? '#f9f8f4' : '#f1f0ec');
+      ctx.fill();
+      ctx.strokeStyle = equipped ? ACCENT : (owned > 0 ? 'rgba(0,0,0,0.1)' : 'rgba(0,0,0,0.05)');
+      ctx.lineWidth = equipped ? 2.5 : 1;
+      ctx.stroke();
+
+      var mx = ix + 30, my = iy + cellH / 2;
+      if (owned > 0) {
+        drawMarble(ctx, mx, my, 16, it.color, game, null, it);
+      } else {
+        ctx.beginPath();
+        ctx.arc(mx, my, 15, 0, U.TAU);
+        ctx.fillStyle = 'rgba(0,0,0,0.12)';
+        ctx.fill();
+        ctx.textAlign = 'center';
+        font(ctx, 18);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText('?', mx, my + 1);
+      }
+
+      ctx.textAlign = 'left';
+      font(ctx, 20);
+      ctx.fillStyle = owned > 0 ? INK : SUB;
+      ctx.fillText(it.name, ix + 56, iy + 30);
+
+      font(ctx, 16, false);
+      ctx.fillStyle = equipped ? ACCENT : SUB;
+      ctx.fillText(equipped ? '使用中' : (owned > 0 ? '拥有 ×' + owned : '未收集'), ix + 56, iy + 58);
+
+      if (owned > 0 && game._colItemCbs && game._colItemCbs[it.id]) {
+        game.frameButtons.push({ x: ix, y: iy, w: cellW, h: cellH, cb: game._colItemCbs[it.id] });
+      }
+    }
+
+    /* 机台配色主题 (2列 × 2行) */
+    var secY = gridY + 4 * (cellH + gy) + 12;
+    ctx.textAlign = 'left';
+    font(ctx, 20);
+    ctx.fillStyle = INK;
+    ctx.fillText('机台主题 (每套消耗 3 张礼品卡解锁)', gridX, secY);
+
+    var metas = CFG.themeMeta || [];
+    var tw = 300, th = 64, tgx = 16, tgy = 10;
+    var ty0 = secY + 24;
+    for (var ti = 0; ti < metas.length; ti++) {
+      var tm = metas[ti];
+      var tr = Math.floor(ti / 2), tc = ti % 2;
+      var tx = gridX + tc * (tw + tgx);
+      var ty = ty0 + tr * (th + tgy);
+      var unlocked = col.isThemeUnlocked(tm.id);
+      var active = game.theme === tm.id;
+      var pal = CFG.palettes[tm.id] || CFG.palettes.min;
+
+      rr(ctx, tx, ty, tw, th, 14);
+      ctx.fillStyle = active ? '#fff3ef' : '#f8f7f3';
+      ctx.fill();
+      ctx.strokeStyle = active ? ACCENT : 'rgba(0,0,0,0.09)';
+      ctx.lineWidth = active ? 2.5 : 1;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(tx + 28, ty + th / 2, 13, 0, U.TAU);
+      ctx.fillStyle = pal.cabYellow;
+      ctx.fill();
+      ctx.strokeStyle = pal.ledRed;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      ctx.textAlign = 'left';
+      font(ctx, 21);
+      ctx.fillStyle = INK;
+      ctx.fillText(tm.name, tx + 52, ty + 24);
+
+      font(ctx, 16, false);
+      ctx.fillStyle = active ? ACCENT : (unlocked ? BODY : '#c77a14');
+      var stTxt = active ? '当前使用' : (unlocked ? '点击切换' : ('需 ' + tm.cost + ' 张礼品卡解锁'));
+      ctx.fillText(stTxt, tx + 52, ty + 46);
+
+      if (game._themePickCbs && game._themePickCbs[tm.id]) {
+        game.frameButtons.push({ x: tx, y: ty, w: tw, h: th, cb: game._themePickCbs[tm.id] });
+      }
+    }
+
+    var eqItem = col.getEquippedItem();
+    ctx.textAlign = 'center';
+    font(ctx, 17, false);
+    ctx.fillStyle = SUB;
+    ctx.fillText(eqItem ? ('当前装备: ' + eqItem.name + ' · ' + eqItem.desc) : '当前装备: 随机经典彩色玻璃珠', W / 2, cy + ch - 110);
+
+    button(game, W / 2 - 140, cy + ch - 84, 280, 60, '返回', game._onCloseSubmenu, { primary: true, size: 28 });
+  }
+
+  /* ---------- 好友排行 / 生涯战绩 ---------- */
+
+  function renderRank(game) {
+    var ctx = game.ctx;
+    var W = game.view.W, H = game.view.H;
+    ctx.fillStyle = 'rgba(25,22,18,0.62)';
+    ctx.fillRect(0, 0, W, H);
+
+    var isWx = game.platform.name === 'wechat';
+    var cw = 660, ch = Math.min(H - 110, isWx ? 820 : 700);
+    var cx = W / 2 - cw / 2, cy = H / 2 - ch / 2;
+    card(ctx, cx, cy, cw, ch, 30);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    font(ctx, 34);
+    ctx.fillStyle = INK;
+    ctx.fillText(isWx ? '微信好友排行榜' : '生涯战绩看板', W / 2, cy + 48);
+
+    if (isWx) {
+      var tabW = 240, tabH = 46;
+      button(game, W / 2 - tabW - 10, cy + 80, tabW, tabH, '单次最高', game._onRankTabBest, { primary: game.rankTab === 'best_win', size: 22 });
+      button(game, W / 2 + 10, cy + 80, tabW, tabH, '玩具球榜', game._onRankTabPrizes, { primary: game.rankTab === 'total_prizes', size: 22 });
+
+      var bx = cx + 30, by = cy + 144, boxW = cw - 60, boxH = ch - 300;
+      rr(ctx, bx, by, boxW, boxH, 18);
+      ctx.fillStyle = '#f6f5f0';
+      ctx.fill();
+      ctx.strokeStyle = HAIR;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      game._rankBox = { x: bx, y: by, w: boxW, h: boxH };
+      var sc = game.platform.getSharedCanvas();
+      if (sc && sc.width > 0 && sc.height > 0) {
+        ctx.save();
+        rr(ctx, bx, by, boxW, boxH, 18);
+        ctx.clip();
+        ctx.drawImage(sc, bx, by, boxW, boxH);
+        ctx.restore();
+      } else {
+        font(ctx, 22, false);
+        ctx.fillStyle = SUB;
+        ctx.fillText('正在读取好友战绩...', W / 2, by + boxH / 2);
+      }
+
+      font(ctx, 21, false);
+      ctx.fillStyle = BODY;
+      ctx.fillText('我的纪录: 最大单次 +' + U.fmt(game.bestWin) + '   ·   累计玩具球 ×' + game.prizeBallsTotal, W / 2, cy + ch - 122);
+    } else {
+      game._rankBox = null;
+      font(ctx, 19, false);
+      ctx.fillStyle = SUB;
+      ctx.fillText('累计战绩与收集进度自动保存在本地', W / 2, cy + 88);
+
+      var winRate = game.totalLaunches > 0 ? Math.round((game.totalWins / game.totalLaunches) * 100) : 0;
+      var colCount = MG.collection ? MG.collection.unlockedCount() : 0;
+      var stats = [
+        { k: '最大单次赢珠', v: '+' + U.fmt(game.bestWin) + ' 颗', hi: true },
+        { k: '最高连中纪录', v: game.bestStreak + ' 连中', hi: true },
+        { k: '累计发射次数', v: U.fmt(game.totalLaunches) + ' 次', hi: false },
+        { k: '总中奖 / 命中率', v: U.fmt(game.totalWins) + ' 次 (' + winRate + '%)', hi: false },
+        { k: '玩具球图鉴', v: colCount + ' / 12 款 (共 ' + game.prizeBallsTotal + ')', hi: false },
+        { k: '累计礼品卡', v: game.giftCardsTotal + ' 张', hi: false }
+      ];
+      var sw = 282, sh = 122, sgx = 24, sgy = 18;
+      var sx0 = cx + (cw - (2 * sw + sgx)) / 2;
+      var sy0 = cy + 122;
+      for (var si = 0; si < stats.length; si++) {
+        var sr = Math.floor(si / 2), sc2 = si % 2;
+        var sx = sx0 + sc2 * (sw + sgx);
+        var sy = sy0 + sr * (sh + sgy);
+        rr(ctx, sx, sy, sw, sh, 16);
+        ctx.fillStyle = '#f7f6f1';
+        ctx.fill();
+        ctx.strokeStyle = HAIR;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        font(ctx, 19, false);
+        ctx.fillStyle = SUB;
+        ctx.fillText(stats[si].k, sx + sw / 2, sy + 38);
+        font(ctx, 28);
+        ctx.fillStyle = stats[si].hi ? ACCENT : INK;
+        ctx.fillText(stats[si].v, sx + sw / 2, sy + 80);
+      }
+    }
+
+    button(game, W / 2 - 140, cy + ch - 86, 280, 60, '返回', game._onCloseSubmenu, { primary: true, size: 28 });
   }
 
   /* ---------- 暂停 ---------- */
@@ -618,7 +1029,9 @@
     ctx.fillRect(0, 0, W, H);
 
     var compact = H < 1400;
-    var cw = 620, ch = compact ? 540 : 600;
+    var hasNew = game.roundNewItems && game.roundNewItems.length > 0;
+    var cw = 620;
+    var ch = (compact ? 610 : 660) + (hasNew ? 34 : 0);
     var cx = W / 2 - cw / 2, cy = H / 2 - ch / 2;
     card(ctx, cx, cy, cw, ch, 30);
 
@@ -626,38 +1039,58 @@
     ctx.textBaseline = 'middle';
     font(ctx, 38);
     ctx.fillStyle = INK;
-    ctx.fillText('弹珠用完啦', W / 2, cy + 78);
+    ctx.fillText('弹珠用完啦', W / 2, cy + 68);
 
     font(ctx, 24, false);
     ctx.fillStyle = SUB;
-    ctx.fillText('发射 ' + game.launched + ' 次 · 中奖 ' + game.wins + ' 次', W / 2, cy + 142);
-    font(ctx, 62);
+    ctx.fillText('发射 ' + game.launched + ' 次 · 中奖 ' + game.wins + ' 次', W / 2, cy + 126);
+    font(ctx, 60);
     ctx.fillStyle = ACCENT;
-    ctx.fillText('最大单次 +' + U.fmt(game.lastEarned), W / 2, cy + 208);
+    ctx.fillText('最大单次 +' + U.fmt(game.lastEarned), W / 2, cy + 190);
 
-    font(ctx, 26, false);
-    ctx.fillStyle = BODY;
-    ctx.fillText('玩具球 ×' + game.prizeBalls + '    礼品卡 ×' + game.giftCards, W / 2, cy + 282);
     font(ctx, 25, false);
+    ctx.fillStyle = BODY;
+    ctx.fillText('玩具球 ×' + game.prizeBalls + '    礼品卡 ×' + game.giftCards, W / 2, cy + 258);
+    font(ctx, 24, false);
     ctx.fillStyle = SUB;
-    ctx.fillText('最大单次纪录  +' + U.fmt(game.bestWin), W / 2, cy + 336);
+    ctx.fillText('最大单次纪录  +' + U.fmt(game.bestWin), W / 2, cy + 306);
     if (game.newRecord) {
-      var bw2 = 110, bh2 = 40;
-      rr(ctx, W / 2 + 120, cy + 336 - bh2 / 2, bw2, bh2, bh2 / 2);
+      var bw2 = 104, bh2 = 38;
+      rr(ctx, W / 2 + 118, cy + 306 - bh2 / 2, bw2, bh2, bh2 / 2);
       ctx.fillStyle = ACCENT;
       ctx.fill();
-      font(ctx, 22, false);
+      font(ctx, 20, false);
       ctx.fillStyle = '#fff';
-      ctx.fillText('新纪录', W / 2 + 175, cy + 336);
+      ctx.fillText('新纪录', W / 2 + 170, cy + 306);
     }
 
-    var bw = 420, bh = 82, bx = W / 2 - bw / 2;
-    var by = cy + (compact ? 400 : 430);
-    if (game.platform.isMinigame) {
-      button(game, bx, by, bw, bh * 0.72, '分享给好友', game._onShare, { size: 26 });
-      by += bh * 0.72 + 24;
+    var by = cy + 356;
+    if (hasNew) {
+      font(ctx, 21);
+      ctx.fillStyle = '#d97b14';
+      ctx.fillText('★ 新解锁图鉴: ' + game.roundNewItems.slice(0, 2).join('、'), W / 2, by);
+      by += 38;
     }
-    button(game, bx, by, bw, bh, '再来一局(补20颗)', game._onRestart, { primary: true, size: 32 });
+
+    var bw = 420, bh = 68, bx = W / 2 - bw / 2;
+    if (!game.revivedThisRound) {
+      var reviveN = CFG.ads ? CFG.ads.reviveBalls : 12;
+      var rLabel;
+      if (game.canReviveWithAd && game.canReviveWithAd()) {
+        rLabel = '看视频 · 补' + reviveN + '颗续局';
+      } else if (game.platform.isMinigame) {
+        rLabel = '分享好友 · 补' + reviveN + '颗续局';
+      } else {
+        rLabel = '免费续命 · 补' + reviveN + '颗';
+      }
+      button(game, bx, by, bw, bh, rLabel, game._onRevive, { primary: true, size: 28 });
+      by += bh + 14;
+    }
+    if (game.platform.isMinigame) {
+      button(game, bx, by, bw, 56, '分享给好友', game._onShare, { size: 24 });
+      by += 56 + 14;
+    }
+    button(game, bx, by, bw, bh, '再来一局(补20颗)', game._onRestart, { primary: !!game.revivedThisRound, size: 29 });
   }
 
   MG.ui = {
@@ -673,6 +1106,8 @@
     iconButton: iconButton,
     renderMenu: renderMenu,
     renderHelp: renderHelp,
+    renderCollection: renderCollection,
+    renderRank: renderRank,
     renderPause: renderPause,
     renderResult: renderResult
   };

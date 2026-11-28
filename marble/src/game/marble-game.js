@@ -25,7 +25,12 @@
     this.prizeBallsTotal = platform.storage.get('mm_prizes', 0) | 0;
     this.giftCardsTotal = platform.storage.get('mm_cards', 0) | 0;
     this.bestWin = platform.storage.get('mm_bestwin', 0) | 0;
+    this.totalLaunches = platform.storage.get('mm_total_launches', 0) | 0;
+    this.totalWins = platform.storage.get('mm_total_wins', 0) | 0;
+    this.bestStreak = platform.storage.get('mm_best_streak', 0) | 0;
     this.songIdx = platform.storage.get('mm_song', 0) | 0;
+    if (MG.collection) MG.collection.init(platform, this.prizeBallsTotal);
+
     /* 双声道音量:音效 / 音乐各自独立(旧 mm_vol 迁移为两者初值) */
     var legacyVol = Math.max(0, Math.min(1, platform.storage.get('mm_vol', 0.8)));
     this.volSfx = Math.max(0, Math.min(1, platform.storage.get('mm_vol_sfx', legacyVol)));
@@ -48,12 +53,15 @@
     this.selIdx = 0;
     this.launched = 0;
     this.wins = 0;
+    this.streak = 0;
     this.maxWin = 0;
     this.prizeBalls = 0;
     this.giftCards = 0;
     this.tierPopT = 0;
     this.newRecord = false;
     this.roundEnded = false;
+    this.revivedThisRound = false;
+    this.roundNewItems = [];
     this.lastEarned = 0;
     this.skinIdx = 0;
     this.endTimer = -1;
@@ -63,6 +71,10 @@
     this.chargeT = 0;
     this.sliderArmed = false;
     this._downT = 0;
+    this._pendingSidebarBonus = false;
+    this.rankTab = 'best_win';
+    this._rankBox = null;
+    this._rankDragY = null;
     this.frameButtons = [];
     this.fx = MG.fx.create();
     this.bg = null;
@@ -76,13 +88,38 @@
     this._onResume = function () { self.state = 'play'; self.stateT = 0; MG.music.play(); };
     this._onStartGame = function () { self.startGame(); };
     this._onRestart = function () { self.restartRound(); };
-    this._onOpenHelp = function () { self.state = 'help'; self.stateT = 0; };
-    this._onCloseHelp = function () { self.state = 'menu'; self.stateT = 0; };
-    this._onToggleTheme = function () { self.setTheme(self.theme === 'arcade' ? 'min' : 'arcade'); };
+    this._onOpenHelp = function () { self.state = 'help'; self.stateT = 0; MG.audio.play('click'); };
+    this._onOpenCollection = function () { self.state = 'collection'; self.stateT = 0; MG.audio.play('click'); };
+    this._onOpenRank = function () { self.openRank(); };
+    this._onCloseSubmenu = function () { self.closeSubmenu(); };
+    this._onCloseHelp = this._onCloseSubmenu;
+    this._onToggleTheme = function () { self.cycleTheme(); };
     this._onSidebar = function () { self.platform.addToSidebar(); };
     this._onShare = function () {
+      self.platform.captureShareCard();
       self.platform.share('我在「弹弹弹珠吧」中了 ' + self.wins + ' 次,最大单次赢 ' + U.fmt(self.maxWin) + ' 颗弹珠!');
     };
+    this._onRevive = function () { self.reviveRound(); };
+    this._onEquipAuto = function () { self.equipCollectible('auto'); };
+    this._onRankTabBest = function () { self.setRankTab('best_win'); };
+    this._onRankTabPrizes = function () { self.setRankTab('total_prizes'); };
+
+    this._colItemCbs = {};
+    if (MG.collection) {
+      var colItems = MG.collection.items();
+      for (var ci = 0; ci < colItems.length; ci++) {
+        (function (id) {
+          self._colItemCbs[id] = function () { self.equipCollectible(id); };
+        })(colItems[ci].id);
+      }
+    }
+    this._themePickCbs = {};
+    var metas = CFG.themeMeta || [];
+    for (var mi = 0; mi < metas.length; mi++) {
+      (function (id) {
+        self._themePickCbs[id] = function () { self.unlockOrSwitchTheme(id); };
+      })(metas[mi].id);
+    }
     this._tierCbs = [];
     for (var ti = 0; ti < CFG.tiers.length; ti++) {
       (function (idx) {
@@ -90,8 +127,12 @@
       })(ti);
     }
 
-    /* 主题:极简(默认)/ 复古街机 */
-    this.theme = platform.storage.get('mm_theme', 'min') === 'arcade' ? 'arcade' : 'min';
+    /* 主题:极简(默认)/ 复古街机 / 霓虹夜市 / 薄荷汽水 */
+    var savedTheme = platform.storage.get('mm_theme', 'min');
+    if (!CFG.palettes[savedTheme] || (MG.collection && !MG.collection.isThemeUnlocked(savedTheme))) {
+      savedTheme = 'min';
+    }
+    this.theme = savedTheme;
     CFG.setTheme(this.theme);
 
     this.buildBoard(0);
@@ -102,9 +143,55 @@
       if (self.sliderArmed) {
         var p = self.toLogical(pt.x, pt.y);
         self.setChannelVolume(self.sliderArmed, p.x);
+      } else if (self._rankDragY != null && self.state === 'rank' && self.platform.name === 'wechat') {
+        var p2 = self.toLogical(pt.x, pt.y);
+        var dy = self._rankDragY - p2.y;
+        self._rankDragY = p2.y;
+        if (Math.abs(dy) >= 2) self.platform.postOpenData({ type: 'scroll', dy: dy });
       }
     });
     platform.onTouch('up', function (pt) { self.handleUp(pt); });
+
+    /* 前后台生命周期与音频打断恢复 */
+    if (platform.onLifecycle) {
+      platform.onLifecycle(
+        function () {
+          self.charging = false;
+          self.sliderArmed = false;
+          self._rankDragY = null;
+          MG.music.suspend();
+        },
+        function () {
+          self._last = 0;
+          if (self.state !== 'pause') MG.music.resumeIfNeeded();
+        }
+      );
+    }
+
+    /* 抖音侧边栏复访奖励 */
+    if (platform.onSidebarRevisit) {
+      platform.onSidebarRevisit(function () {
+        self._pendingSidebarBonus = true;
+        if (self.state === 'play') self.grantSidebarBonus();
+      });
+    }
+
+    /* 被动转发 & 朋友圈文案与截图 */
+    if (platform.setShareProvider) {
+      platform.setShareProvider(function () {
+        var colN = MG.collection ? MG.collection.unlockedCount() : 0;
+        var title = self.bestWin > 0
+          ? ('我在「弹弹弹珠吧」最高赢过 ' + U.fmt(self.bestWin) + ' 颗弹珠，已收 ' + colN + '/12 款玻璃珠！')
+          : '童年校门口的玻璃弹珠机，按住蓄力比比手气！';
+        return { title: title, imageUrl: self.platform._shareImg || '' };
+      });
+    }
+
+    /* 浏览器端键盘快捷键 */
+    if (platform.onKey) {
+      platform.onKey(function (msg) { self.handleKey(msg); });
+    }
+
     platform.onResize(function () {
       /* 窗口尺寸变化时先退还在飞弹珠的投入,重建棋盘后恢复亮灯状态 */
       if (self.world && self.world.balls.length > 0) {
@@ -184,20 +271,53 @@
 
   /* ================= 流程 ================= */
 
+  function todayKey() {
+    var d = new Date();
+    var m = d.getMonth() + 1;
+    var day = d.getDate();
+    return d.getFullYear() + '-' + (m < 10 ? '0' + m : m) + '-' + (day < 10 ? '0' + day : day);
+  }
+
+  Game.prototype.grantSidebarBonus = function () {
+    if (!this._pendingSidebarBonus) return;
+    this._pendingSidebarBonus = false;
+    var today = todayKey();
+    if (this.platform.storage.get('mm_sidebar_date', '') === today) return;
+    this.platform.storage.set('mm_sidebar_date', today);
+    this.bank += 10;
+    MG.audio.play('star');
+    this.fxLabel(this.view.W / 2, this.board.floorY - 210, '侧边栏复访 +10颗!', { size: 26, color: '#ffd166', life: 1.5 });
+  };
+
+  Game.prototype.applyStartBonuses = function () {
+    var today = todayKey();
+    if (this.platform.storage.get('mm_daily_date', '') !== today) {
+      this.platform.storage.set('mm_daily_date', today);
+      this.bank += 5;
+      MG.audio.play('star');
+      this.fxLabel(this.view.W / 2, this.board.floorY - 165, '每日首局幸运补给 +5颗!', { size: 25, color: '#ffd166', life: 1.5 });
+    }
+    this.grantSidebarBonus();
+  };
+
   Game.prototype.startGame = function () {
-    MG.music.play();   /* 确保从暂停回菜单再开局时背景音乐正常恢复 */
+    MG.music.play();
     this.bank = CFG.startBank;
     this.selIdx = 0;
     this.launched = 0;
     this.wins = 0;
+    this.streak = 0;
     this.maxWin = 0;
     this.prizeBalls = 0;
     this.giftCards = 0;
     this.roundEnded = false;
+    this.revivedThisRound = false;
+    this.roundNewItems = [];
     this.buildBoard(1);
     this.applyLit();
     this.state = 'play';
     this.stateT = 0;
+    this.applyStartBonuses();
     MG.audio.play('click');
   };
 
@@ -207,24 +327,143 @@
     this.selIdx = 0;
     this.launched = 0;
     this.wins = 0;
+    this.streak = 0;
     this.maxWin = 0;
     this.prizeBalls = 0;
     this.giftCards = 0;
     this.roundEnded = false;
+    this.revivedThisRound = false;
+    this.roundNewItems = [];
     this.buildBoard((this.round || 0) + 1);
     this.applyLit();
     this.state = 'play';
     this.stateT = 0;
+    this.applyStartBonuses();
     MG.audio.play('click');
   };
 
   Game.prototype.backToMenu = function () {
     this.charging = false;
     this.sliderArmed = false;
+    this._rankDragY = null;
+    this.platform.postOpenData && this.platform.postOpenData({ type: 'hide' });
     this.state = 'menu';
     this.stateT = 0;
     this.buildBoard(0);
     MG.audio.play('click');
+  };
+
+  Game.prototype.openRank = function () {
+    this.state = 'rank';
+    this.stateT = 0;
+    this._rankDragY = null;
+    if (this.platform.name === 'wechat') {
+      this.platform.postOpenData({ type: 'showRank', tab: this.rankTab, w: 600, h: 520 });
+    }
+    MG.audio.play('click');
+  };
+
+  Game.prototype.setRankTab = function (tab) {
+    if (this.rankTab === tab) return;
+    this.rankTab = tab;
+    if (this.platform.name === 'wechat') {
+      this.platform.postOpenData({ type: 'showRank', tab: tab, w: 600, h: 520 });
+    }
+    MG.audio.play('click');
+  };
+
+  Game.prototype.closeSubmenu = function () {
+    if (this.state === 'rank' && this.platform.postOpenData) {
+      this.platform.postOpenData({ type: 'hide' });
+    }
+    this._rankDragY = null;
+    this.state = 'menu';
+    this.stateT = 0;
+    MG.audio.play('click');
+  };
+
+  Game.prototype.equipCollectible = function (id) {
+    if (!MG.collection) return;
+    if (id !== 'auto' && MG.collection.getEquippedId() === id) id = 'auto';
+    if (MG.collection.setEquipped(id)) {
+      MG.audio.play('click');
+    }
+  };
+
+  Game.prototype.unlockOrSwitchTheme = function (id) {
+    if (!MG.collection) { this.setTheme(id); return; }
+    if (MG.collection.isThemeUnlocked(id)) {
+      this.setTheme(id);
+      MG.audio.play('click');
+      return;
+    }
+    var cost = CFG.themeCost || 3;
+    if (this.giftCardsTotal >= cost) {
+      this.giftCardsTotal -= cost;
+      this.platform.storage.set('mm_cards', this.giftCardsTotal);
+      MG.collection.unlockTheme(id);
+      this.setTheme(id);
+      MG.audio.play('star');
+      this.fxLabel(this.view.W / 2, 160, '解锁新机台主题: ' + this.themeLabel() + '!', { size: 24, color: '#ffd166', life: 1.5 });
+    } else {
+      MG.audio.play('click');
+      this.fxLabel(this.view.W / 2, 160, '还差 ' + (cost - this.giftCardsTotal) + ' 张礼品卡 (×6中奖可得)', { size: 22, color: '#fff8ea', life: 1.3 });
+    }
+  };
+
+  Game.prototype.cycleTheme = function () {
+    var metas = CFG.themeMeta || [{ id: 'min' }, { id: 'arcade' }];
+    var unlocked = [];
+    for (var i = 0; i < metas.length; i++) {
+      if (!MG.collection || MG.collection.isThemeUnlocked(metas[i].id)) unlocked.push(metas[i].id);
+    }
+    if (!unlocked.length) unlocked = ['min'];
+    var cur = unlocked.indexOf(this.theme);
+    var nextId = unlocked[(cur + 1) % unlocked.length];
+    this.setTheme(nextId);
+    MG.audio.play('click');
+  };
+
+  Game.prototype.canReviveWithAd = function () {
+    var ads = CFG.ads || {};
+    var unitId = this.platform.name === 'wechat' ? ads.wxUnitId : (this.platform.name === 'douyin' ? ads.dyUnitId : '');
+    return this.platform.hasRewardedAd ? this.platform.hasRewardedAd(unitId) : false;
+  };
+
+  Game.prototype.reviveRound = function () {
+    if (this.revivedThisRound) return;
+    var self = this;
+    var ads = CFG.ads || { wxUnitId: '', dyUnitId: '', reviveBalls: 12 };
+    var reviveN = ads.reviveBalls || 12;
+    var unitId = this.platform.name === 'wechat' ? ads.wxUnitId : (this.platform.name === 'douyin' ? ads.dyUnitId : '');
+
+    function grantRevive() {
+      self.revivedThisRound = true;
+      self.roundEnded = false;
+      self.bank += reviveN;
+      self.clampTier();
+      self.applyLit();
+      self.state = 'play';
+      self.stateT = 0;
+      MG.music.play();
+      MG.audio.play('star');
+      self.fxLabel(self.view.W / 2, self.board.floorY - 140, '补给 +' + reviveN + ' 颗继续本局!', { size: 28, color: '#ffd166', life: 1.5 });
+    }
+
+    if (this.platform.hasRewardedAd && this.platform.hasRewardedAd(unitId)) {
+      MG.music.suspend();
+      this.platform.showRewardedAd(unitId, function (ok) {
+        MG.music.resumeIfNeeded();
+        if (ok) grantRevive();
+        else self.fxLabel(self.view.W / 2, self.board.floorY - 140, '需完整观看视频才可补珠哦', { size: 22, color: '#fff8ea', life: 1.2 });
+      });
+    } else if (this.platform.isMinigame) {
+      this.platform.captureShareCard && this.platform.captureShareCard();
+      this.platform.share('弹珠用完啦，快来帮我接力「弹弹弹珠吧」！');
+      grantRevive();
+    } else {
+      grantRevive();
+    }
   };
 
   Game.prototype.cycleMusic = function () {
@@ -262,6 +501,8 @@
     this.giftCardsTotal += this.giftCards;
     this.state = 'result';
     this.stateT = 0;
+    this.platform.uploadScore && this.platform.uploadScore(this.bestWin, this.prizeBallsTotal);
+    this.platform.captureShareCard && this.platform.captureShareCard();
     MG.audio.play(this.newRecord ? 'record' : 'over');
   };
 
@@ -314,6 +555,13 @@
         return;
       }
     }
+    if (this.state === 'rank' && this.platform.name === 'wechat' && this._rankBox) {
+      var rb = this._rankBox;
+      if (p.x >= rb.x && p.x <= rb.x + rb.w && p.y >= rb.y && p.y <= rb.y + rb.h) {
+        this._rankDragY = p.y;
+        return;
+      }
+    }
     if (this.state === 'pause' && this.sliders) {
       for (var s = 0; s < this.sliders.length; s++) {
         var sl = this.sliders[s];
@@ -353,6 +601,7 @@
   };
 
   Game.prototype.handleUp = function () {
+    this._rankDragY = null;
     if (this.sliderArmed) { this.sliderArmed = false; return; }
     if (!this.charging) return;
     this.charging = false;
@@ -360,6 +609,37 @@
     var quick = (this.time - this._downT) < CFG.launcher.tapJudge;
     var power = quick ? CFG.launcher.tapPower : this.chargePower();
     this.launch(power);
+  };
+
+  Game.prototype.handleKey = function (msg) {
+    if (!msg) return;
+    if (msg.action === 'mute') {
+      this.toggleMute();
+      return;
+    }
+    if (msg.action === 'pause') {
+      if (this.state === 'play') this._onPause();
+      else if (this.state === 'pause') this._onResume();
+      else if (this.state === 'help' || this.state === 'collection' || this.state === 'rank') this.closeSubmenu();
+      return;
+    }
+    if (this.state !== 'play') return;
+    if (msg.action === 'tier') {
+      this.selectTier(msg.index);
+      return;
+    }
+    if (msg.action === 'charge') {
+      if (msg.down) {
+        if (this.charging || this.world.balls.length > 0 || this.bank < this.tier().cost) return;
+        MG.audio.unlock();
+        MG.music.unlock();
+        this.charging = true;
+        this.chargeT = 0;
+        this._downT = this.time;
+      } else {
+        this.handleUp();
+      }
+    }
   };
 
   Game.prototype.chargePower = function () {
@@ -381,6 +661,8 @@
     }
     this.bank -= tier.cost;
     this.launched++;
+    this.totalLaunches++;
+    this.platform.storage.set('mm_total_launches', this.totalLaunches);
 
     var lane = this.board.lane;
     var cp = CFG.launcher.crestPower;
@@ -396,7 +678,9 @@
     }
     var speed = U.lerp(CFG.launcher.minSpeed, CFG.launcher.maxSpeed, lp);
     var jx = U.rand(-16, 16);
-    var m = new MG.entities.Marble(lane.spawn.x + jx * 0.4, lane.spawn.y, jx * 3, -speed * U.rand(0.975, 1.025), this.skinIdx++ % C.marbleTints.length);
+    var skin = this.skinIdx++ % C.marbleTints.length;
+    var m = new MG.entities.Marble(lane.spawn.x + jx * 0.4, lane.spawn.y, jx * 3, -speed * U.rand(0.975, 1.025), skin);
+    m.style = MG.collection ? MG.collection.getBallAppearance(skin, C.marbleTints) : null;
     m.bet = tier.cost;
     m.mult = tier.mult;
     this.world.addBall(m);
@@ -461,7 +745,7 @@
   };
 
   Game.prototype.setTheme = function (t) {
-    this.theme = (t === 'arcade') ? 'arcade' : 'min';
+    this.theme = CFG.palettes[t] ? t : 'min';
     this.platform.storage.set('mm_theme', this.theme);
     MG.config.setTheme(this.theme);
     this._segSprites = {};
@@ -469,6 +753,10 @@
   };
 
   Game.prototype.themeLabel = function () {
+    var metas = CFG.themeMeta || [];
+    for (var i = 0; i < metas.length; i++) {
+      if (metas[i].id === this.theme) return metas[i].name;
+    }
     return this.theme === 'arcade' ? '复古街机' : '极简';
   };
 
@@ -482,12 +770,29 @@
       var gained = (m.bet || 1) * (m.mult || this.tier().mult);
       this.bank += gained;
       this.wins++;
+      this.streak++;
+      this.totalWins++;
+      this.platform.storage.set('mm_total_wins', this.totalWins);
+      if (this.streak > this.bestStreak) {
+        this.bestStreak = this.streak;
+        this.platform.storage.set('mm_best_streak', this.bestStreak);
+      }
       if (gained > this.maxWin) this.maxWin = gained;
       this.prizeBalls += 1;
       var gotCard = (m.mult || 2) >= CFG.giftCardMult;
       if (gotCard) this.giftCards += 1;
       hole.flash = 1;
-      MG.fx.drop(this.fx, m.x, m.y, m.r, C.marbleTints[m.skin % C.marbleTints.length]);
+      MG.fx.drop(this.fx, m.x, m.y, m.r, (m.style && m.style.color) || C.marbleTints[m.skin % C.marbleTints.length]);
+
+      var colDraw = MG.collection ? MG.collection.drawPrize() : null;
+      if (colDraw && colDraw.isNew) {
+        if (this.roundNewItems.indexOf(colDraw.item.name) < 0) this.roundNewItems.push(colDraw.item.name);
+        this.fxLabel(this.view.W / 2, b.floorY - 235, '★ 解锁新图鉴: ' + colDraw.item.name, { size: 26, color: '#ffd166', life: 1.8 });
+        MG.audio.play('star');
+      }
+      if (this.streak >= 2) {
+        this.fxLabel(this.view.W / 2, b.floorY - 285, '🔥 ' + this.streak + ' 连中!', { size: 32, color: '#ffcf5e', life: 1.4 });
+      }
 
       MG.fx.text(this.fx, this.view.W / 2, b.floorY - 170, '中 奖  ×' + (m.mult || 2), { size: 56, color: '#e8352e', life: 1.6 });
       this.fxLabel(hole.cx, b.floorY - 96, '+' + gained + ' 颗  玩具球+1' + (gotCard ? '  礼品卡+1' : ''), { size: 26, color: '#fff8ea', life: 1.5 });
@@ -496,9 +801,11 @@
       MG.audio.play('jackpot');
       MG.fx.shake(this.fx, 10);
       this.platform.vibrate();
+      this.platform.captureShareCard && this.platform.captureShareCard();
     } else {
+      this.streak = 0;
       hole.flash = 0.6;
-      MG.fx.drop(this.fx, m.x, m.y, m.r, C.marbleTints[m.skin % C.marbleTints.length]);
+      MG.fx.drop(this.fx, m.x, m.y, m.r, (m.style && m.style.color) || C.marbleTints[m.skin % C.marbleTints.length]);
       MG.fx.burst(this.fx, m.x, b.floorY - 26, '#d9b26a', 8, 180);
       MG.audio.play('slot', { pitch: 0.85, vol: 0.6 });
     }
@@ -536,6 +843,12 @@
 
       m.age += dt;
       m.wallSndT -= dt;
+      /* 滚动自转:按纯滚动近似 ω ≈ v/r(球心速度除以半径)换算角速度,
+         乘 0.9 的系数让纹路转得到位又不过快。竖直分量给较小权重,
+         使弹珠自由下落时也有轻微转动,不会看着像"平移的贴图"。 */
+      m.spin = (m.spin || 0) + ((m.vx * 0.62 + m.vy * 0.16) / Math.max(6, m.r)) * dt;
+      /* 对整圈取模,避免长时间对局后数值无限增长(保持有效精度) */
+      if (m.spin > U.TAU || m.spin < -U.TAU) m.spin = m.spin % U.TAU;
 
       /* 拖尾(复用槽位对象避免高频分配) */
       m.trailT -= dt;
@@ -596,360 +909,11 @@
     }
   };
 
-  /* ================= 背景缓存(整个静态机台 + 静态圆钉) ================= */
+  /* ================= 渲染(委托 MG.renderer 绘制机台与场内动态) ================= */
 
   Game.prototype.buildBg = function () {
-    var p = this.platform;
-    var W = this.view.W, H = this.view.H;
-    var b = this.board;
-    var cw = p.canvas.width, ch = p.canvas.height;
-    /* 复用同一张离屏画布,避免每次重建/换主题泄漏 ~5MB 纹理 */
-    var off = this.bg;
-    if (!off) {
-      off = p.createOffscreen(cw, ch);
-    } else if (off.width !== cw || off.height !== ch) {
-      off.width = cw;
-      off.height = ch;
-    }
-    var ctx = off.getContext('2d');
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, cw, ch);
-
-    var ui = MG.ui;
-    if (p.isMinigame) {
-      ctx.fillStyle = C.cabYellowHi;
-      ctx.fillRect(0, 0, cw, ch);
-    }
-
-    var s = this.view.scale * p.dpr;
-    ctx.setTransform(s, 0, 0, s, this.view.offX * p.dpr, this.view.offY * p.dpr);
-
-    /* ---- 机身 ---- */
-    ui.rr(ctx, -3, -3, W + 6, H + 6, 34);
-    var body = ctx.createLinearGradient(0, 0, 0, H);
-    body.addColorStop(0, C.cabYellowHi);
-    body.addColorStop(0.5, C.cabYellow);
-    body.addColorStop(1, C.cabYellowLo);
-    ctx.fillStyle = body;
-    ctx.fill();
-
-    /* 白色外框 */
-    ui.rr(ctx, 8, 8, W - 16, H - 16, 28);
-    ctx.strokeStyle = C.frame;
-    ctx.lineWidth = 12;
-    ctx.stroke();
-
-    var ARC = CFG.themeName === 'arcade';
-
-    /* ---- 顶部标题面板 ---- */
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    if (ARC) {
-      ui.drawStarSticker(ctx, 60, 120, 13, 0.2, 0.8);
-      ui.drawStarSticker(ctx, 268, 44, 10, 0.5, 0.7);
-      ui.drawStarSticker(ctx, 600, 40, 12, 0.1, 0.8);
-      ui.drawStarSticker(ctx, 40, 240, 11, 0.7, 0.7);
-      ui.drawStarSticker(ctx, 300, 250, 9, 0.3, 0.6);
-      ui.drawPuppy(ctx, 152, (this.iconRowY || 42) + 80, 50);
-      ctx.save();
-      ctx.translate(452, 78);
-      ctx.rotate(-0.025);
-      ui.rr(ctx, -172, -38, 344, 76, 20);
-      ctx.fillStyle = '#e8352e';
-      ctx.fill();
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 4;
-      ctx.stroke();
-      ui.font(ctx, 46);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText('弹弹弹珠吧', 0, 2);
-      ui.drawStarSticker(ctx, -146, 0, 9, 0, 0.95);
-      ui.drawStarSticker(ctx, 146, 0, 9, 0, 0.95);
-      ctx.restore();
-    } else {
-      var titleY = Math.max(196, (this.iconRowY || 42) + 64);
-      ui.font(ctx, 46);
-      ctx.fillStyle = C.panelText;
-      ctx.fillText('弹弹弹珠吧', 160, titleY);
-      ui.font(ctx, 17, false);
-      ctx.fillStyle = C.dim;
-      ctx.fillText('MARBLE MACHINE', 160, titleY + 40);
-    }
-
-    /* 深色 LED 显示屏底座 */
-    this._ledBank = { x: 300, y: 200, w: 200, h: 84 };
-    this._ledTier = { x: 512, y: 200, w: 140, h: 84 };
-    var leds = [this._ledBank, this._ledTier];
-    var labels = ['弹珠库', '倍率'];
-    for (var li = 0; li < 2; li++) {
-      var lr = leds[li];
-      ui.rr(ctx, lr.x, lr.y, lr.w, lr.h, 14);
-      ctx.fillStyle = C.segBg;
-      ctx.fill();
-      ui.font(ctx, 16, false);
-      ctx.fillStyle = C.ledLabel;
-      ctx.fillText(labels[li], lr.x + lr.w / 2, lr.y + 20);
-    }
-
-    /* ---- 场地 ---- */
-    var R2 = b.cornerL.r;
-    function fieldPath(c) {
-      c.beginPath();
-      c.moveTo(b.fieldX0 + R2, b.ceilingY);
-      c.lineTo(W - 15 - R2, b.ceilingY);
-      c.arcTo(W - 15, b.ceilingY, W - 15, b.ceilingY + R2, R2);
-      c.lineTo(W - 15, b.floorY - 6);
-      c.lineTo(b.fieldX0, b.floorY - 6);
-      c.lineTo(b.fieldX0, b.ceilingY + R2);
-      c.arcTo(b.fieldX0, b.ceilingY, b.fieldX0 + R2, b.ceilingY, R2);
-      c.closePath();
-    }
-    fieldPath(ctx);
-    var field = ctx.createLinearGradient(0, b.ceilingY, 0, b.floorY);
-    field.addColorStop(0, C.fieldTop);
-    field.addColorStop(1, C.fieldBot);
-    ctx.fillStyle = field;
-    ctx.fill();
-
-    if (ARC) {
-      ctx.save();
-      fieldPath(ctx);
-      ctx.clip();
-      var deco = [[120, 470, 16], [380, 430, 13], [560, 500, 15], [210, 700, 18], [480, 760, 14], [90, 950, 15], [340, 1000, 17], [560, 1010, 13], [160, 1150, 14], [420, 1180, 12]];
-      for (var di = 0; di < deco.length; di++) {
-        ui.drawStarSticker(ctx, deco[di][0], deco[di][1], deco[di][2], di * 0.7, 0.5);
-      }
-      ctx.globalAlpha = 0.28;
-      ctx.fillStyle = C.glassShine;
-      ctx.beginPath();
-      ctx.moveTo(W * 0.16, b.ceilingY);
-      ctx.lineTo(W * 0.4, b.ceilingY);
-      ctx.lineTo(W * 0.12, b.floorY);
-      ctx.lineTo(-W * 0.12, b.floorY);
-      ctx.closePath();
-      ctx.fill();
-      ctx.beginPath();
-      ctx.moveTo(W * 0.52, b.ceilingY);
-      ctx.lineTo(W * 0.6, b.ceilingY);
-      ctx.lineTo(W * 0.32, b.floorY);
-      ctx.lineTo(W * 0.24, b.floorY);
-      ctx.closePath();
-      ctx.fill();
-      ctx.globalAlpha = 1;
-      ctx.restore();
-    }
-
-    /* ---- 静态圆钉烘焙进离屏层(极简主题全部圆钉 + 复古主题非 LED 钉) ---- */
-    for (var pi = 0; pi < b.pegs.length; pi++) {
-      var spg = b.pegs[pi];
-      if (ARC && spg.led) continue;
-      ctx.beginPath();
-      ctx.arc(spg.x + 1, spg.y + 2, spg.r, 0, U.TAU);
-      ctx.fillStyle = 'rgba(0,0,0,0.07)';
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(spg.x, spg.y, spg.r, 0, U.TAU);
-      ctx.fillStyle = C.pegBody;
-      ctx.fill();
-      ctx.strokeStyle = C.pegRim;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-    }
-
-    /* ---- 发射道槽 ---- */
-    ctx.fillStyle = C.laneSlot;
-    ctx.fillRect(b.lane.x0 + 8, b.lane.top, (W - 28) - (b.lane.x0 + 8), b.lane.floorY - b.lane.top);
-    ctx.fillStyle = C.laneEdge;
-    ctx.fillRect(b.lane.x0 - 7, b.lane.top, 14, b.lane.floorY - b.lane.top);
-    ctx.save();
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.strokeStyle = C.trackMain;
-    ctx.lineWidth = 14;
-    ctx.beginPath();
-    ctx.moveTo(b.fieldX0, b.floorY - 56);
-    ctx.lineTo(b.fieldX0, b.cornerL.cy);
-    ctx.arc(b.cornerL.cx, b.cornerL.cy, b.cornerL.r, Math.PI, Math.PI * 1.5, false);
-    ctx.lineTo(b.cornerR.cx, b.ceilingY);
-    ctx.arc(b.cornerR.cx, b.cornerR.cy, b.cornerR.r, Math.PI * 1.5, Math.PI * 2, false);
-    ctx.lineTo(W - 21, b.floorY - 56);
-    ctx.stroke();
-    ctx.strokeStyle = C.trackHi;
-    ctx.lineWidth = 3;
-    ctx.stroke();
-    ctx.restore();
-
-    /* 墙边斜挡板 */
-    ctx.save();
-    ctx.lineCap = 'round';
-    ctx.strokeStyle = C.trackMain;
-    ctx.lineWidth = 10;
-    for (var wi = 0; wi < b.walls.length; wi++) {
-      var wsg = b.walls[wi];
-      if (wsg.kind !== 'deflector') continue;
-      ctx.beginPath();
-      ctx.moveTo(wsg.x1, wsg.y1);
-      ctx.lineTo(wsg.x2, wsg.y2);
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    /* 弹道内墙顶圆帽 */
-    ctx.beginPath();
-    ctx.arc(b.lane.x0, b.lane.top, 8, 0, U.TAU);
-    ctx.fillStyle = C.capDot;
-    ctx.fill();
-
-    /* ---- 边框 LED 灯带(复古主题静态底) ---- */
-    if (ARC) {
-      for (var bi = 0; bi < b.borderLeds.length; bi++) {
-        var bd = b.borderLeds[bi];
-        var col = bd.color === 'red' ? C.ledRed : C.ledGreen;
-        ctx.beginPath();
-        ctx.arc(bd.x, bd.y, 7, 0, U.TAU);
-        ctx.fillStyle = C.ledDim;
-        ctx.fill();
-        ctx.beginPath();
-        ctx.arc(bd.x, bd.y, 4.5, 0, U.TAU);
-        ctx.fillStyle = col;
-        ctx.globalAlpha = 0.55;
-        ctx.fill();
-        ctx.globalAlpha = 1;
-      }
-    }
-
-    /* ---- 洞口条 ---- */
-    ui.rr(ctx, b.fieldX0 - 8, b.floorY - 58, b.fieldRight - b.fieldX0 + 16, 66, 16);
-    if (ARC) {
-      var rail = ctx.createLinearGradient(0, b.floorY - 58, 0, b.floorY + 8);
-      rail.addColorStop(0, C.railHi);
-      rail.addColorStop(1, C.rail);
-      ctx.fillStyle = rail;
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(90,55,15,0.6)';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-    } else {
-      ctx.fillStyle = C.rail;
-      ctx.fill();
-    }
-
-    for (var hi = 0; hi < b.holes.length; hi++) {
-      var hk = b.holes[hi];
-      ctx.beginPath();
-      ctx.ellipse(hk.cx, b.floorY - 26, b.pw * 0.5 - 6, 14, 0, 0, U.TAU);
-      ctx.fillStyle = C.holeDark;
-      ctx.fill();
-      ctx.strokeStyle = C.holeStroke;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-    }
-    /* 隔针 */
-    for (var dvi = 0; dvi < b.dividers.length; dvi++) {
-      var dv = b.dividers[dvi];
-      ctx.strokeStyle = C.dividerLine;
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      ctx.moveTo(dv.x1, dv.y1);
-      ctx.lineTo(dv.x1, b.floorY);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(dv.x1, dv.y1, 5.5, 0, U.TAU);
-      ctx.fillStyle = C.capFill;
-      ctx.fill();
-      ctx.strokeStyle = C.capStroke;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-    }
-
-    /* ---- 操作台 ---- */
-    var panelY = H - b.panelH;
-    ui.rr(ctx, 8, panelY, W - 12, H - panelY - 4, 24);
-    if (ARC) {
-      var panel = ctx.createLinearGradient(0, panelY, 0, H);
-      panel.addColorStop(0, C.cabYellowHi);
-      panel.addColorStop(1, C.cabYellow);
-      ctx.fillStyle = panel;
-      ctx.fill();
-      ctx.strokeStyle = C.frame;
-      ctx.lineWidth = 6;
-      ctx.stroke();
-    } else {
-      ctx.fillStyle = C.cabYellowHi;
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(0,0,0,0.06)';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-    }
-
-    ctx.textAlign = 'left';
-    ui.font(ctx, 22);
-    ctx.fillStyle = C.panelText;
-    ctx.fillText('弹珠库', 46, panelY + 40);
-
-    /* GO 按钮底座 */
-    this._go = { x: 195, y: panelY + 148, r: 44 };
-    if (ARC) {
-      ctx.beginPath();
-      ctx.arc(this._go.x, this._go.y, this._go.r + 12, 0, U.TAU);
-      var rim = ctx.createLinearGradient(this._go.x - 56, this._go.y - 56, this._go.x + 56, this._go.y + 56);
-      rim.addColorStop(0, '#e8eaee');
-      rim.addColorStop(0.5, '#b9bcc4');
-      rim.addColorStop(1, '#8f939e');
-      ctx.fillStyle = rim;
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(this._go.x, this._go.y, this._go.r, 0, U.TAU);
-      ctx.fillStyle = 'rgba(70,40,8,0.3)';
-      ctx.fill();
-    } else {
-      ctx.save();
-      ctx.shadowColor = 'rgba(40,35,25,0.22)';
-      ctx.shadowBlur = 18;
-      ctx.shadowOffsetY = 6;
-      ctx.beginPath();
-      ctx.arc(this._go.x, this._go.y, this._go.r, 0, U.TAU);
-      ctx.fillStyle = C.goBg;
-      ctx.fill();
-      ctx.restore();
-    }
-
-    /* 力度条 */
-    this._bar = { x: 288, y: panelY + 56, w: 32, h: b.panelH - 118 };
-    ui.rr(ctx, this._bar.x, this._bar.y, this._bar.w, this._bar.h, 10);
-    ctx.fillStyle = C.barTrack;
-    ctx.fill();
-    if (ARC) {
-      ctx.strokeStyle = C.panelText;
-      ctx.lineWidth = 3;
-      ctx.stroke();
-    }
-    ctx.textAlign = 'center';
-    ui.font(ctx, 18, false);
-    ctx.fillStyle = C.dim;
-    ctx.fillText('力度', this._bar.x + this._bar.w / 2, this._bar.y - 16);
-
-    ctx.textAlign = 'center';
-    ui.font(ctx, 20);
-    ctx.fillStyle = C.panelText;
-    ctx.fillText('投入弹珠(选倍率)', 536, panelY + 40);
-    ui.font(ctx, 16, false);
-    ctx.fillStyle = C.dim;
-    ctx.fillText('投入越多 · 倍率越高 · 亮灯越少', 536, panelY + 148);
-
-    ctx.textAlign = 'center';
-    ui.font(ctx, 11, false);
-    ctx.fillStyle = C.finePrint;
-    ctx.fillText('本游戏适合8周岁以上用户使用 · 弹珠只供游戏，严禁吞食', W / 2, panelY + 202);
-
-    ui.font(ctx, 20, false);
-    ctx.fillStyle = ARC ? C.panelText : C.dim;
-    ctx.fillText('按住蓄力 · 松手弹珠', this._go.x, panelY + b.panelH - 20);
-
-    this.bg = off;
+    if (MG.renderer) MG.renderer.buildBg(this);
   };
-
-  /* ================= 渲染 ================= */
 
   Game.prototype.render = function () {
     var ctx = this.ctx;
@@ -971,9 +935,10 @@
     this.frameButtons.length = 0;
 
     var st = this.state;
-    var allowTopHud = (st !== 'help');
+    var isSub = (st === 'help' || st === 'collection' || st === 'rank');
+    var allowTopHud = !isSub;
 
-    /* 顶部图标簇(help 全屏遮罩时不注册底层按钮,防穿透) */
+    /* 顶部图标簇(全屏遮罩时不注册底层按钮,防穿透) */
     MG.ui.iconButton(this, 56, this.iconRowY, 24, 'sound', allowTopHud ? this._onToggleMute : null);
     MG.ui.iconButton(this, 106, this.iconRowY, 24, 'music', allowTopHud ? this._onCycleMusic : null);
     if (p.name === 'douyin' && st === 'menu') {
@@ -988,342 +953,30 @@
     } else if (st === 'help') {
       MG.ui.renderMenu(this, true);
       MG.ui.renderHelp(this);
+    } else if (st === 'collection') {
+      MG.ui.renderMenu(this, true);
+      MG.ui.renderCollection(this);
+    } else if (st === 'rank') {
+      MG.ui.renderMenu(this, true);
+      MG.ui.renderRank(this);
     } else {
       this.renderPlay();
       if (st === 'pause') MG.ui.renderPause(this);
       else if (st === 'result') MG.ui.renderResult(this);
     }
 
-    /* 菜单/说明页切歌提示飘字统一在最上层绘制(此前仅 play 绘制导致菜单切歌无提示) */
-    if ((st === 'menu' || st === 'help') && MG.fx.hasActive(this.fx)) {
+    /* 菜单/二级页提示飘字统一在最上层绘制 */
+    if ((st === 'menu' || isSub) && MG.fx.hasActive(this.fx)) {
       MG.fx.render(ctx, this.fx);
     }
   };
 
   Game.prototype.renderPlay = function () {
-    var ctx = this.ctx;
-    var p = this.platform;
-    var b = this.board;
-    var W = this.view.W, H = this.view.H;
-    var t = this.time;
-    var ui = MG.ui;
-    var ARC = CFG.themeName === 'arcade';
-    var isPlay = (this.state === 'play');
-    var i;
-
-    /* ---- 背板:LED 数值 + 暂停按钮(仅 play 态注册可点区域,防弹窗点击穿透) ---- */
-    this.drawSeg('bank', this._ledBank, String(this.bank));
-    this.drawSeg('tier', this._ledTier, '×' + this.tier().mult);
-    ui.iconButton(this, 206, this.iconRowY, 24, 'pause', isPlay ? this._onPause : null);
-    if (p.name === 'douyin') {
-      ui.iconButton(this, 256, this.iconRowY, 24, 'sidebar', isPlay ? this._onSidebar : null);
-    }
-
-    /* ---- 弹道箭头 ---- */
-    var gap = 90;
-    var anim = (t * 170) % gap;
-    ctx.fillStyle = C.laneArrow;
-    for (i = 0; i < 5; i++) {
-      var ay = b.lane.floorY - 60 - i * gap + anim;
-      if (ay < b.lane.top + 30 || ay > b.lane.floorY - 20) continue;
-      ctx.beginPath();
-      ctx.moveTo(b.lane.cx - 9, ay + 11);
-      ctx.lineTo(b.lane.cx, ay - 9);
-      ctx.lineTo(b.lane.cx + 9, ay + 11);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    /* ---- 边框 LED 追逐灯(复古主题:用预渲染辉光替代逐帧 shadowBlur) ---- */
-    if (ARC) {
-      var bl = b.borderLeds;
-      var head = Math.floor(t * 7) % bl.length;
-      for (var k = 0; k < 3; k++) {
-        var idx = (head + k) % bl.length;
-        var bd = bl[idx];
-        var col = bd.color === 'red' ? C.ledRed : C.ledGreen;
-        var a0 = 0.9 - k * 0.25;
-        ui.drawGlow(ctx, bd.x, bd.y, 14, 14, col, a0 * 0.85, p);
-        ctx.save();
-        ctx.globalAlpha = a0;
-        ctx.beginPath();
-        ctx.arc(bd.x, bd.y, 5.5, 0, U.TAU);
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
-        ctx.restore();
-      }
-    }
-
-    /* ---- 拉杆闪亮(发射瞬间) ---- */
-    if (this.launcherPulse > 0) {
-      ctx.save();
-      ctx.globalAlpha = this.launcherPulse * 0.55;
-      ctx.beginPath();
-      ctx.arc(b.lane.cx, b.lane.floorY - 30, 19, 0, U.TAU);
-      ctx.fillStyle = C.pulseColor;
-      ctx.fill();
-      ctx.restore();
-    }
-
-    /* ---- 钉子动态层(静态钉已在 buildBg 烘焙;此处仅画复古 LED 钉与受击闪光) ---- */
-    for (i = 0; i < b.pegs.length; i++) {
-      var pg = b.pegs[i];
-      if (ARC && pg.led) {
-        var lc = pg.led === 'red' ? C.ledRed : C.ledGreen;
-        var pulse = 0.5 + 0.5 * Math.sin(t * 2.2 + i * 1.7);
-        ui.drawGlow(ctx, pg.x, pg.y, pg.r + 8 + pulse * 4, pg.r + 8 + pulse * 4, lc, 0.55 + pulse * 0.35, p);
-        ctx.beginPath();
-        ctx.arc(pg.x, pg.y, pg.r, 0, U.TAU);
-        ctx.fillStyle = lc;
-        ctx.fill();
-        ctx.beginPath();
-        ctx.arc(pg.x - pg.r * 0.3, pg.y - pg.r * 0.3, pg.r * 0.3, 0, U.TAU);
-        ctx.fillStyle = 'rgba(255,255,255,0.85)';
-        ctx.fill();
-      }
-      if (pg.flash > 0) {
-        ctx.globalAlpha = pg.flash * 0.9;
-        ctx.fillStyle = C.pegFlash;
-        ctx.beginPath();
-        ctx.arc(pg.x, pg.y, pg.r + 3, 0, U.TAU);
-        ctx.fill();
-        ctx.globalAlpha = 1;
-      }
-    }
-
-    /* ---- 大弹柱 ---- */
-    for (i = 0; i < b.bumpers.length; i++) {
-      var bp = b.bumpers[i];
-      var r = bp.r + bp.pulse * 5;
-      if (ARC) {
-        var bg2 = ctx.createRadialGradient(bp.x - r * 0.3, bp.y - r * 0.3, 2, bp.x, bp.y, r);
-        bg2.addColorStop(0, 'rgba(255,255,255,0.95)');
-        bg2.addColorStop(0.6, 'rgba(235,225,200,0.9)');
-        bg2.addColorStop(1, 'rgba(180,150,95,0.9)');
-        ctx.beginPath();
-        ctx.arc(bp.x, bp.y, r, 0, U.TAU);
-        ctx.fillStyle = bg2;
-        ctx.fill();
-        ctx.strokeStyle = C.bumperRing;
-        ctx.lineWidth = 3;
-        ctx.stroke();
-      } else {
-        ctx.beginPath();
-        ctx.arc(bp.x + 1.5, bp.y + 2.5, r, 0, U.TAU);
-        ctx.fillStyle = 'rgba(0,0,0,0.08)';
-        ctx.fill();
-        ctx.beginPath();
-        ctx.arc(bp.x, bp.y, r, 0, U.TAU);
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
-        ctx.strokeStyle = C.bumperRing;
-        ctx.lineWidth = 2.5;
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(bp.x, bp.y, r * 0.55, 0, U.TAU);
-        ctx.strokeStyle = 'rgba(0,0,0,0.08)';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-      }
-    }
-
-    /* ---- 亮灯洞(动态辉光精灵) ---- */
-    var holeRx = b.pw * 0.5 - 6;
-    for (i = 0; i < b.holes.length; i++) {
-      var hk = b.holes[i];
-      if (hk.lit) {
-        var pulse2 = 0.5 + 0.5 * Math.sin(t * 3.4 + i);
-        ui.drawGlow(ctx, hk.cx, b.floorY - 26, holeRx + 14 + pulse2 * 6, 26 + pulse2 * 5, C.holeLit, 0.7 + pulse2 * 0.25, p);
-        ctx.beginPath();
-        ctx.ellipse(hk.cx, b.floorY - 26, holeRx, 14, 0, 0, U.TAU);
-        ctx.fillStyle = C.holeLit;
-        ctx.fill();
-        ctx.beginPath();
-        ctx.ellipse(hk.cx, b.floorY - 26, holeRx * 0.45, 5.5, 0, 0, U.TAU);
-        ctx.fillStyle = '#ffd9c9';
-        ctx.fill();
-      }
-      if (hk.flash > 0) {
-        ctx.globalAlpha = hk.flash * 0.85;
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.ellipse(hk.cx, b.floorY - 26, holeRx, 14, 0, 0, U.TAU);
-        ctx.fill();
-        ctx.globalAlpha = 1;
-      }
-    }
-
-    /* ---- 玻璃弹珠 ---- */
-    var tints = C.marbleTints;
-    var balls = this.world.balls;
-    for (i = 0; i < balls.length; i++) {
-      var m = balls[i];
-      if (m.dead) continue;
-      var tintC = tints[m.skin % tints.length];
-      for (var k2 = 0; k2 < m.trail.length; k2++) {
-        var tr = m.trail[k2];
-        var a = (k2 + 1) / m.trail.length;
-        ctx.globalAlpha = a * 0.16;
-        ctx.fillStyle = tintC;
-        ctx.beginPath();
-        ctx.arc(tr.x, tr.y, m.r * (0.3 + 0.5 * a), 0, U.TAU);
-        ctx.fill();
-      }
-      ctx.globalAlpha = 1;
-      ui.drawMarble(ctx, m.x, m.y, m.r, tintC, this);
-    }
-
-    /* ---- 特效(仅在有活跃粒子/飘字时执行圆角裁剪绘制) ---- */
-    if (MG.fx.hasActive(this.fx)) {
-      ctx.save();
-      ui.rr(ctx, 2, 2, W - 4, H - 4, 34);
-      ctx.clip();
-      MG.fx.render(ctx, this.fx);
-      ctx.restore();
-    }
-
-    /* ---- 操作台动态:档位按钮 / GO / 力度条 / 托盘 ---- */
-    var cw = 70, ch = 64, gap2 = 5;
-    var cx0 = 536 - (CFG.tiers.length * (cw + gap2) - gap2) / 2;
-    for (i = 0; i < CFG.tiers.length; i++) {
-      var tp = CFG.tiers[i];
-      var cx = cx0 + i * (cw + gap2);
-      var cy = H - b.panelH + 62;
-      var disabled = tp.cost > this.bank;
-      var selected = !disabled && (i === this.selIdx);
-      ui.rr(ctx, cx, cy, cw, ch, 14);
-      if (selected) {
-        ctx.fillStyle = C.selBg;
-        ctx.fill();
-      } else if (disabled) {
-        ctx.fillStyle = C.pillDis;
-        ctx.fill();
-      } else {
-        ctx.fillStyle = C.pillBg;
-        ctx.fill();
-      }
-      ctx.strokeStyle = selected ? C.selBg : C.pillLine;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ui.font(ctx, 17, false);
-      ctx.fillStyle = selected ? C.selSub : (disabled ? C.pillDisText : C.dim);
-      ctx.fillText(tp.cost + '颗', cx + cw / 2, cy + 18);
-      ui.font(ctx, 26);
-      ctx.fillStyle = selected ? '#ffffff' : (disabled ? C.pillDisText : C.pillText);
-      ctx.fillText('×' + tp.mult, cx + cw / 2, cy + 44);
-      if (isPlay && !disabled) {
-        this.frameButtons.push({ x: cx, y: cy, w: cw, h: ch, cb: this._tierCbs[i] });
-      }
-    }
-
-    var power = this.charging ? this.chargePower() : 0;
-    var pc = power < 0.4 ? C.pow1 : (power < 0.8 ? C.pow2 : C.pow3);
-
-    if (power > 0.01) {
-      var bar = this._bar;
-      var fh = (bar.h - 8) * power;
-      ui.rr(ctx, bar.x + 4, bar.y + bar.h - 4 - fh, bar.w - 8, fh, 7);
-      ctx.fillStyle = pc;
-      ctx.fill();
-    }
-
-    var go = this._go;
-    var pressed = this.charging;
-    ctx.beginPath();
-    ctx.arc(go.x, go.y, pressed ? go.r - 3 : go.r, 0, U.TAU);
-    if (ARC) {
-      var gg = ctx.createRadialGradient(go.x - 12, go.y - 14, 6, go.x, go.y, go.r);
-      gg.addColorStop(0, pressed ? '#ff8f7a' : '#ff6a52');
-      gg.addColorStop(1, pressed ? C.goPress : C.goBg);
-      ctx.fillStyle = gg;
-      ctx.fill();
-      ctx.strokeStyle = C.goRing;
-      ctx.lineWidth = 3;
-      ctx.stroke();
-    } else {
-      ctx.fillStyle = pressed ? C.goPress : C.goBg;
-      ctx.fill();
-    }
-    ui.font(ctx, 30);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#ffffff';
-    ctx.fillText('GO', go.x, go.y + 1);
-
-    if (this.charging) {
-      ctx.beginPath();
-      ctx.arc(go.x, go.y, go.r + 10, -Math.PI / 2, -Math.PI / 2 + power * U.TAU * 0.83);
-      ctx.strokeStyle = pc;
-      ctx.lineWidth = 6;
-      ctx.lineCap = 'round';
-      ctx.stroke();
-      ctx.lineCap = 'butt';
-    }
-    if (this.launcherPulse > 0) {
-      ctx.beginPath();
-      ctx.arc(go.x, go.y, go.r + 10 + this.launcherPulse * 14, 0, U.TAU);
-      ctx.strokeStyle = C.pulseRing + (0.45 * this.launcherPulse) + ')';
-      ctx.lineWidth = 4;
-      ctx.stroke();
-    }
-
-    /* 弹珠库托盘点位(走离屏弹珠精灵缓存) */
-    var n2 = Math.min(this.bank, 6);
-    for (i = 0; i < n2; i++) {
-      var tx = 50 + (i % 3) * 34;
-      var ty = H - b.panelH + 86 + Math.floor(i / 3) * 36;
-      ui.drawMarble(ctx, tx, ty, 12, tints[i % tints.length], this);
-    }
-    if (this.bank > 6) {
-      ui.font(ctx, 22);
-      ctx.textAlign = 'left';
-      ctx.fillStyle = C.panelText;
-      ctx.fillText('×' + this.bank, 50, H - b.panelH + 168);
-    }
+    if (MG.renderer) MG.renderer.renderPlay(this);
   };
 
-  /* 红色 LED 数码管(按内容脏标记缓存到小离屏条,保留发光质感且零逐帧重算) */
   Game.prototype.drawSeg = function (slotKey, rect, text) {
-    var ctx = this.ctx;
-    var p = this.platform;
-    var s = this.view.scale * p.dpr;
-    var entry = this._segSprites[slotKey];
-    var sig = text + '|' + this.theme + '|' + Math.round(s * 100);
-    if ((!entry || entry.sig !== sig) && p.createOffscreen) {
-      try {
-        var pw = Math.max(8, Math.ceil(rect.w * s));
-        var ph = Math.max(8, Math.ceil(rect.h * s));
-        var cvs = entry ? entry.cvs : p.createOffscreen(pw, ph);
-        if (cvs.width !== pw || cvs.height !== ph) { cvs.width = pw; cvs.height = ph; }
-        var sctx = cvs.getContext('2d');
-        sctx.setTransform(1, 0, 0, 1, 0, 0);
-        sctx.clearRect(0, 0, pw, ph);
-        sctx.setTransform(s, 0, 0, s, 0, 0);
-        sctx.textAlign = 'center';
-        sctx.textBaseline = 'middle';
-        MG.ui.segFont(sctx, rect.w > 180 ? 52 : 46);
-        sctx.shadowColor = C.segRed;
-        sctx.shadowBlur = 16;
-        sctx.fillStyle = C.segRed;
-        sctx.fillText(text, rect.w / 2, rect.h * 0.62);
-        entry = { cvs: cvs, sig: sig, w: pw / s, h: ph / s };
-        this._segSprites[slotKey] = entry;
-      } catch (e) { entry = null; }
-    }
-    if (entry) {
-      ctx.drawImage(entry.cvs, rect.x, rect.y, entry.w, entry.h);
-      return;
-    }
-    ctx.save();
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.translate(rect.x + rect.w / 2, rect.y + rect.h * 0.62);
-    MG.ui.segFont(ctx, rect.w > 180 ? 52 : 46);
-    ctx.fillStyle = C.segRed;
-    ctx.fillText(text, 0, 0);
-    ctx.restore();
+    if (MG.renderer) MG.renderer.drawSeg(this, slotKey, rect, text);
   };
 
   /* ================= 主循环 ================= */
