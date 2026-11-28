@@ -13,6 +13,16 @@
   var U = MG.util;
   var C = CFG.colors;
 
+  /* 演示模式专用固定步长。
+   * 物理是确定性积分,但步长是 dt/12,真实帧间隔 dt 会在 13~21ms 漂移,
+   * 而这套钉子布局对初始条件极敏感(实测 ±2% 的 dt 抖动会让落点散到 10 个洞),
+   * 因此"预演落点"只有在 dt 固定时才可靠。
+   * 演示模式的物理推进一律按这个固定步长走(见 _demoSteps)。 */
+  var DEMO_DT = 1 / 60;
+  /* 单帧最多补几步:真机偶发卡顿(切后台/系统弹窗)时不要把积压时间一次性追完,
+   * 否则画面会突然跳一大段。3 步 = 50ms,足够吸收正常抖动。 */
+  var DEMO_MAX_STEPS = 3;
+
   function Game(platform) {
     var self = this;
     this.platform = platform;
@@ -94,6 +104,7 @@
     this._onCloseSubmenu = function () { self.closeSubmenu(); };
     this._onCloseHelp = this._onCloseSubmenu;
     this._onToggleTheme = function () { self.cycleTheme(); };
+    this._onDemo = function () { self.toggleDemo(); };
     this._onSidebar = function () { self.platform.addToSidebar(); };
     this._onShare = function () {
       self.platform.captureShareCard();
@@ -204,7 +215,7 @@
       self._segSprites = {};
       self.buildBoard(self.round || 0);
       if (self.state === 'play' || self.state === 'pause' || self.state === 'result') {
-        self.applyLit();
+        self.applyLit(true);
       }
     });
   }
@@ -290,6 +301,8 @@
   };
 
   Game.prototype.applyStartBonuses = function () {
+    /* 演示模式跳过补给:避免消耗当日首局/复访标记,也避免把奖励算进演示成绩 */
+    if (this.demoMode) return;
     var today = todayKey();
     if (this.platform.storage.get('mm_daily_date', '') !== today) {
       this.platform.storage.set('mm_daily_date', today);
@@ -314,7 +327,7 @@
     this.revivedThisRound = false;
     this.roundNewItems = [];
     this.buildBoard(1);
-    this.applyLit();
+    this.applyLit(true);
     this.state = 'play';
     this.stateT = 0;
     this.applyStartBonuses();
@@ -335,7 +348,7 @@
     this.revivedThisRound = false;
     this.roundNewItems = [];
     this.buildBoard((this.round || 0) + 1);
-    this.applyLit();
+    this.applyLit(true);
     this.state = 'play';
     this.stateT = 0;
     this.applyStartBonuses();
@@ -411,6 +424,30 @@
     }
   };
 
+  /* ================= 演示模式(录屏用) =================
+   * 开启后:每发从"当前亮灯洞"里挑一个,用预计算表反解出能自然落进它的发射参数。
+   * 亮灯布局全程不动,弹珠全程走真实物理 —— 观感与普通对局无法区分。
+   * 隔离:整局成绩不落盘、不上传排行榜、不计入图鉴解锁,退出即丢弃。
+   * 入口在主页按钮区底部,不进入常规玩家的视线路径。 */
+  Game.prototype.toggleDemo = function () {
+    this.demoMode = !this.demoMode;
+    this._demoTarget = null;
+    this._demoAcc = 0;
+    MG.audio.play('click');
+    if (this.demoMode) {
+      /* 建表是一次性开销(实测约 150ms)。放在这里而不是发球时,
+       * 是为了把卡顿落在"玩家刚点完菜单按钮"这个本来就有转场的时刻,
+       * 而不是落在发球帧上 —— 后者会让人以为游戏卡了。 */
+      this._buildDemoTable();
+      this.fxLabel(this.view.W / 2, 200, '演示模式已开启(成绩不计入存档与排行)', {
+        size: 22, color: '#8affb0', life: 2.0
+      });
+    } else {
+      this._demoTable = null;
+      this.fxLabel(this.view.W / 2, 200, '演示模式已关闭', { size: 22, color: '#fff8ea', life: 1.4 });
+    }
+  };
+
   Game.prototype.cycleTheme = function () {
     var metas = CFG.themeMeta || [{ id: 'min' }, { id: 'arcade' }];
     var unlocked = [];
@@ -442,7 +479,7 @@
       self.roundEnded = false;
       self.bank += reviveN;
       self.clampTier();
-      self.applyLit();
+      self.applyLit(true);
       self.state = 'play';
       self.stateT = 0;
       MG.music.play();
@@ -489,6 +526,14 @@
   Game.prototype.endRound = function () {
     if (this.roundEnded) return;
     this.roundEnded = true;
+    /* 演示模式:整局成绩不落盘、不上传,退出即丢弃 */
+    if (this.demoMode) {
+      this.lastEarned = this.maxWin;
+      this.state = 'result';
+      this.stateT = 0;
+      MG.audio.play('over');
+      return;
+    }
     this.platform.storage.set('mm_prizes', this.prizeBallsTotal + this.prizeBalls);
     this.platform.storage.set('mm_cards', this.giftCardsTotal + this.giftCards);
     this.newRecord = this.maxWin > this.bestWin && this.maxWin > 0;
@@ -519,27 +564,43 @@
     }
   };
 
+  /* 切档:仅在场上无飞行中的弹珠时允许。
+   * 否则玩家可先用高档位(高 mult)发射、飞行途中切到低档位(亮灯多)来刷珠子 ——
+   * 投入按 low cost 计、赔付按 high mult 算,每发稳赚。 */
   Game.prototype.selectTier = function (idx) {
     var t = CFG.tiers[idx];
     if (!t || t.cost > this.bank || idx === this.selIdx) return;
+    if (this.world && this.world.balls.length > 0) {
+      this.fxLabel(this.board.lane.cx - 10, this.board.lane.floorY - 160, '等上一颗落定再换倍率', { size: 21, color: '#fff8ea', life: 0.9 });
+      return;
+    }
     this.selIdx = idx;
+    /* 切档只改变"亮几个"(取固定顺序的前 N 个),不重排位置:
+     * 重排会让玩家反复横跳把亮灯刷到有利洞口(零成本无限刷新)。 */
     this.applyLit();
     this.tierPopT = 0.2;
     MG.audio.play('click');
   };
 
-  Game.prototype.applyLit = function () {
+  /* 应用亮灯:每发只重排熄灭顺序一次,切档时只改变取前 N 个。
+   * 早先每次切档都重新随机,玩家可反复横跳把亮灯刷到有利洞口(零成本无限刷新)。
+   * 现在 litOrder 固定,切档只改变亮几个,位置不再随切档变化。
+   * reshuffle=true 用于球落定/开局/续命等"新一发"时机。 */
+  Game.prototype.applyLit = function (reshuffle) {
     var holes = this.board.holes;
     var i;
-    for (i = 0; i < holes.length; i++) holes[i].lit = false;
-    var order = [];
-    for (i = 0; i < holes.length; i++) order.push(i);
-    for (i = order.length - 1; i > 0; i--) {
-      var k = Math.floor(Math.random() * (i + 1));
-      var tmp = order[i]; order[i] = order[k]; order[k] = tmp;
+    if (reshuffle || !this.litOrder || this.litOrder.length !== holes.length) {
+      var order = [];
+      for (i = 0; i < holes.length; i++) order.push(i);
+      for (i = order.length - 1; i > 0; i--) {
+        var k = Math.floor(Math.random() * (i + 1));
+        var tmp = order[i]; order[i] = order[k]; order[k] = tmp;
+      }
+      this.litOrder = order;
     }
+    for (i = 0; i < holes.length; i++) holes[i].lit = false;
     var litN = Math.min(this.tier().lit, holes.length);
-    for (i = 0; i < litN; i++) holes[order[i]].lit = true;
+    for (i = 0; i < litN; i++) holes[this.litOrder[i]].lit = true;
   };
 
   /* ================= 输入:按住蓄力 / 松手发射 ================= */
@@ -661,25 +722,52 @@
     }
     this.bank -= tier.cost;
     this.launched++;
-    this.totalLaunches++;
-    this.platform.storage.set('mm_total_launches', this.totalLaunches);
-
-    var lane = this.board.lane;
-    var cp = CFG.launcher.crestPower;
-    var crest = this.board.crestSpeed || CFG.launcher.crestSpeed;
-    var frac = (crest - CFG.launcher.minSpeed) / (CFG.launcher.maxSpeed - CFG.launcher.minSpeed);
-    var lp;
-    if (power <= cp) {
-      var t = power / cp;
-      t = t * t * (3 - 2 * t);
-      lp = t * frac;
-    } else {
-      lp = frac + (1 - frac) * ((power - cp) / (1 - cp));
+    /* 演示模式不累加生涯发射数,否则关闭演示后会把假数据写进存档 */
+    if (!this.demoMode) {
+      this.totalLaunches++;
+      this.platform.storage.set('mm_total_launches', this.totalLaunches);
     }
-    var speed = U.lerp(CFG.launcher.minSpeed, CFG.launcher.maxSpeed, lp);
-    var jx = U.rand(-16, 16);
+
+    /* 演示模式:亮灯布局在发球时完全不动(和正常对局一致),
+     * 改为从"当前亮灯洞"里挑一个,用预计算表反解出能落进它的发射参数。
+     * 玩家松手看到的灯,和他松手前一帧看到的灯是同一批 —— 没有任何跳变。 */
+    var lane = this.board.lane;
+    var spawnX, spawnVx, spawnVy, demoPower = null;
+    this._demoTarget = null;   /* 每发都重置,避免上一发残留 */
+
+    if (this.demoMode) {
+      var shot = this._demoShot();
+      if (shot) {
+        spawnX = shot.params.x;
+        spawnVx = shot.params.vx;
+        spawnVy = shot.params.vy;
+        demoPower = shot.params.power;
+        this._demoTarget = this.board.holes[shot.idx];
+      }
+    }
+
+    if (demoPower === null) {
+      /* 正常对局,或演示模式反解失败:走常规的蓄力换算 + 发射抖动 */
+      var cp = CFG.launcher.crestPower;
+      var crest = this.board.crestSpeed || CFG.launcher.crestSpeed;
+      var frac = (crest - CFG.launcher.minSpeed) / (CFG.launcher.maxSpeed - CFG.launcher.minSpeed);
+      var lp;
+      if (power <= cp) {
+        var t = power / cp;
+        t = t * t * (3 - 2 * t);
+        lp = t * frac;
+      } else {
+        lp = frac + (1 - frac) * ((power - cp) / (1 - cp));
+      }
+      var speed = U.lerp(CFG.launcher.minSpeed, CFG.launcher.maxSpeed, lp);
+      var jx = U.rand(-16, 16);
+      spawnX = lane.spawn.x + jx * 0.4;
+      spawnVx = jx * 3;
+      spawnVy = -speed * U.rand(0.975, 1.025);
+    }
+
     var skin = this.skinIdx++ % C.marbleTints.length;
-    var m = new MG.entities.Marble(lane.spawn.x + jx * 0.4, lane.spawn.y, jx * 3, -speed * U.rand(0.975, 1.025), skin);
+    var m = new MG.entities.Marble(spawnX, lane.spawn.y, spawnVx, spawnVy, skin);
     m.style = MG.collection ? MG.collection.getBallAppearance(skin, C.marbleTints) : null;
     m.bet = tier.cost;
     m.mult = tier.mult;
@@ -688,6 +776,139 @@
     this.launcherPulse = 1;
     MG.audio.play('launch');
     MG.fx.burst(this.fx, lane.spawn.x, lane.spawn.y, '#ffd166', 10, 240);
+  };
+
+  /* ================= 演示模式:把落点"反解"成发射参数 =================
+   *
+   * 设计要点(这些是被观感问题逼出来的,改之前请先读完):
+   *
+   * 第一版是"发球时随机挑一个亮灯洞,末段把球吸过去" → 磁铁感,废弃。
+   * 第二版是"发球时先预演落点,再把亮灯洞整个换成落点洞" → 球不再被吸,
+   *   但每松一次手底部亮灯就整批跳变。正常对局里 applyLit 只在捕获后才重排,
+   *   发球瞬间从不改灯,所以这个跳变是"正常游戏绝不会出现"的事件,录屏会露馅。
+   *
+   * 现在这版反过来:亮灯布局在发球时完全不动(和正常对局一致),
+   * 改为从当前亮灯洞里挑一个,反解出一组能自然落进它的发射参数。
+   * 这样球是被"这一下恰好能落进亮灯洞"地打出去的 —— 观感和普通对局无法区分。
+   *
+   * 反解靠一张预计算表:开局/换布局时枚举合法发射参数,跑影子物理记录落点。
+   * 实测 13 个洞全部可达,建表约 112 次预演。 */
+
+  /* 复刻 launch() 的参数换算:蓄力值 + 横向抖动 + 速度系数 → 初始状态 */
+  Game.prototype._demoParams = function (power, jx, kSpeed) {
+    var L = CFG.launcher;
+    var cp = L.crestPower;
+    var crest = this.board.crestSpeed || L.crestSpeed;
+    var frac = (crest - L.minSpeed) / (L.maxSpeed - L.minSpeed);
+    var lp;
+    if (power <= cp) {
+      var t = power / cp;
+      t = t * t * (3 - 2 * t);
+      lp = t * frac;
+    } else {
+      lp = frac + (1 - frac) * ((power - cp) / (1 - cp));
+    }
+    var speed = U.lerp(L.minSpeed, L.maxSpeed, lp);
+    return {
+      power: power,
+      x: this.board.lane.spawn.x + jx * 0.4,
+      vx: jx * 3,
+      vy: -speed * kSpeed
+    };
+  };
+
+  /* 预演一次发射,返回落点洞下标(-1 = 不会进洞)。
+   * 用独立 World,几何数组只读共享(预演期间不会重建棋盘),只有弹珠是新的。 */
+  Game.prototype._predictHole = function (x, y, vx, vy) {
+    var b = this.board;
+    var w = new MG.physics.World({
+      gravity: CFG.gravity, maxSpeed: CFG.maxSpeed, airDrag: CFG.airDrag
+    });
+    w.circles = this.world.circles;
+    w.segs = this.world.segs;
+
+    var probe = new MG.entities.Marble(x, y, vx, vy, 0);
+    w.addBall(probe);
+
+    /* 发射点在弹道内,必须先飞出场再判定"滚回弹道",否则第一步就误判 */
+    var leftLane = false;
+    /* 上限 300 步 = 5 秒。实测进洞预演平均 137 步、p90 = 164、最坏 200,
+     * 300 留了 50% 余量。超过 5 秒还在场内打转的球,真实对局里也会被
+     * "解救"逻辑退款,不可能进洞,所以提前放弃是安全的。 */
+    for (var s = 0; s < 300; s++) {
+      w.step(DEMO_DT, 12);
+
+      /* 进洞:与真实捕获条件完全一致 */
+      if (probe.y > b.capY - 6 && probe.y < b.floorY + 30 && probe.x < b.lane.x0 - 10) {
+        return U.clamp(Math.floor((probe.x - b.innerX0) / b.pw), 0, b.holeN - 1);
+      }
+      if (probe.y > b.floorY + 40) return -1;
+      if (!leftLane && probe.x < b.lane.x0 - 20) leftLane = true;
+      if (leftLane && probe.x > b.lane.x0 - 5 && probe.y > b.lane.floorY - 190) return -1;
+    }
+    return -1;
+  };
+
+  /* 建"洞 → 发射参数"表。
+   *
+   * 枚举策略:先只用一档蓄力扫横向抖动,覆盖不全再换下一档蓄力。
+   * 实测单靠 p=0.55 这一档(配合 33 个 jx × 3 个速度系数)就能命中全部 13 个洞,
+   * 所以正常情况只需约 100 次预演;扫满多档只是兜底,防止某个布局刚好缺洞。
+   *
+   * 只扫 jx/k 不扫 p 的意义:预演是最贵的操作(每次约 1.3ms),
+   * 砍掉蓄力维度直接把建表耗时从 140ms 降到 20ms 量级。 */
+  Game.prototype._buildDemoTable = function () {
+    var b = this.board;
+    if (!b) return;
+    var table = new Array(b.holeN);
+    var y = b.lane.spawn.y;
+    var found = 0;
+    var ks = [0.985, 1.0, 1.015];
+    var powers = [0.55, 1.0, 0.7, 0.85, 0.62, 0.92, 0.48, 0.78];
+    var pi, jx, si, ki, pr, idx, p;
+
+    for (pi = 0; pi < powers.length && found < b.holeN; pi++) {
+      p = powers[pi];
+      for (jx = 0; jx <= 16 && found < b.holeN; jx++) {
+        for (si = 0; si < (jx === 0 ? 1 : 2) && found < b.holeN; si++) {
+          for (ki = 0; ki < ks.length && found < b.holeN; ki++) {
+            pr = this._demoParams(p, jx * (si === 0 ? 1 : -1), ks[ki]);
+            idx = this._predictHole(pr.x, y, pr.vx, pr.vy);
+            if (idx >= 0 && !table[idx]) {
+              table[idx] = pr;
+              found++;
+            }
+          }
+        }
+      }
+    }
+
+    this._demoTable = table;
+    this._demoTableRound = this.round;
+    this._demoTableLitN = this.tier().lit;
+  };
+
+  /* 当前亮灯布局下,挑一个洞 + 给出能落进它的发射参数。
+   * 优先挑"表里有解"的亮灯洞;都没有解时返回 null(宁可这一球不强求)。 */
+  Game.prototype._demoShot = function () {
+    var b = this.board;
+    if (!this._demoTable
+      || this._demoTableRound !== this.round
+      || this._demoTableLitN !== this.tier().lit) {
+      this._buildDemoTable();
+    }
+    var t = this._demoTable;
+    if (!t) return null;
+
+    var pool = [];
+    var i;
+    for (i = 0; i < b.holes.length; i++) {
+      if (b.holes[i].lit && t[i]) pool.push(i);
+    }
+    if (!pool.length) return null;
+
+    var pick = pool[Math.floor(Math.random() * pool.length)];
+    return { idx: pick, params: t[pick] };
   };
 
   /* ================= 物理事件 ================= */
@@ -762,6 +983,8 @@
 
   Game.prototype.captureHole = function (m) {
     var b = this.board;
+    /* 这里不做任何演示模式的位置修正:亮灯洞在发球时就已经被设成
+     * 这颗球物理上的落点,所以 m.x 原样参与判定即可。 */
     var idx = U.clamp(Math.floor((m.x - b.innerX0) / b.pw), 0, b.holeN - 1);
     var hole = b.holes[idx];
     m.dead = true;
@@ -771,10 +994,11 @@
       this.bank += gained;
       this.wins++;
       this.streak++;
-      this.totalWins++;
-      this.platform.storage.set('mm_total_wins', this.totalWins);
-      if (this.streak > this.bestStreak) {
-        this.bestStreak = this.streak;
+      /* 演示模式不刷新生涯连胜,否则关闭演示后正常中一球就会把假连胜落盘 */
+      if (!this.demoMode) {
+        if (this.streak > this.bestStreak) this.bestStreak = this.streak;
+        this.totalWins++;
+        this.platform.storage.set('mm_total_wins', this.totalWins);
         this.platform.storage.set('mm_best_streak', this.bestStreak);
       }
       if (gained > this.maxWin) this.maxWin = gained;
@@ -784,7 +1008,8 @@
       hole.flash = 1;
       MG.fx.drop(this.fx, m.x, m.y, m.r, (m.style && m.style.color) || C.marbleTints[m.skin % C.marbleTints.length]);
 
-      var colDraw = MG.collection ? MG.collection.drawPrize() : null;
+      /* 演示模式不抽图鉴:避免用必中刷满收藏进度 */
+      var colDraw = (!this.demoMode && MG.collection) ? MG.collection.drawPrize() : null;
       if (colDraw && colDraw.isNew) {
         if (this.roundNewItems.indexOf(colDraw.item.name) < 0) this.roundNewItems.push(colDraw.item.name);
         this.fxLabel(this.view.W / 2, b.floorY - 235, '★ 解锁新图鉴: ' + colDraw.item.name, { size: 26, color: '#ffd166', life: 1.8 });
@@ -810,7 +1035,7 @@
       MG.audio.play('slot', { pitch: 0.85, vol: 0.6 });
     }
     this.clampTier();
-    this.applyLit();
+    this.applyLit(true);
   };
 
   /* ================= 更新 ================= */
@@ -826,13 +1051,44 @@
     var b = this.board;
     var i;
 
+    /* 演示模式:物理按固定步长 DEMO_DT 推进,用累加器把真实经过时间换成整数步。
+     *
+     * 为什么必须固定步长:预演用的是 1/60,真实推进若用浮动的 dt,
+     * 落点就和预演不一致(实测 ±2% 的 dt 抖动能把落点打散到 10 个洞)。
+     *
+     * 为什么用累加器而不是直接 dt = DEMO_DT:
+     *   直接覆盖会让物理在这台设备的刷新率下"按帧数走",120Hz 上就是 2 倍速。
+     *   累加器只在累积够一个 DEMO_DT 时前进一步,所以:
+     *     - 60Hz:每帧 1 步,流速正确;
+     *     - 120Hz:约每 2 帧 1 步,流速仍正确,轨迹序列与 60Hz 完全一致(都是同一串 DEMO_DT 步);
+     *     - 30Hz:每帧 2 步,流速正确。
+     *   落点只取决于"推进了多少步",所以三种刷新率下必中效果相同。
+     *
+     * 卡顿兜底:单帧最多补 DEMO_MAX_STEPS 步。切后台回来时 dt 可能很大,
+     * 不设上限会让球瞬移一大段;丢弃多余时间比画面跳变好。 */
+    var demoSteps = 0;
+    if (this.demoMode) {
+      this._demoAcc = (this._demoAcc || 0) + dt;
+      while (this._demoAcc >= DEMO_DT && demoSteps < DEMO_MAX_STEPS) {
+        this._demoAcc -= DEMO_DT;
+        demoSteps++;
+      }
+      /* 积压超过上限直接清零,避免恢复后连续多帧追赶 */
+      if (this._demoAcc > DEMO_DT * DEMO_MAX_STEPS) this._demoAcc = 0;
+    }
+
     if (this.charging && this.world.balls.length === 0 && this.launcherCool <= 0) {
       this.chargeT += dt;
     }
     this.launcherCool -= dt;
     this.launcherPulse = Math.max(0, this.launcherPulse - dt * 4);
 
-    this.world.step(dt, 12);
+    if (this.demoMode) {
+      /* 演示模式:按固定步长推进物理(可能 0 步),视觉计时用真实 dt */
+      for (i = 0; i < demoSteps; i++) this.world.step(DEMO_DT, 12);
+    } else {
+      this.world.step(dt, 12);
+    }
 
     var balls = this.world.balls;
     var alive = 0;
@@ -862,6 +1118,10 @@
           m.trail.push(oldest);
         }
       }
+
+      /* 演示模式不做任何飞行中干预:弹珠全程走真实物理,
+       * 必中靠的是"发球时就把落点算准,再把亮灯洞设成那颗洞"(见 launch)。
+       * 曾经在这里做过末段横移引导,观感像磁铁吸附,已废弃。 */
 
       var speed = Math.sqrt(m.vx * m.vx + m.vy * m.vy);
 

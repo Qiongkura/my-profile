@@ -572,8 +572,13 @@
     /* 按钮块位置(先算,装饰球要用它定位)
        旧写法按屏高比例下移(top + 内容高*0.14),屏越高留白越大,按钮堆在上半部。
        改为在「顶栏下缘」与「统计行上缘」之间取中位,中位偏移上限 150px:
-       小屏接近居中,大屏适度下移,不会推到屏幕中线附近。 */
-    var blockH = 256 + 56;                  /* 按钮块总高(最后一行底缘) */
+       小屏接近居中,大屏适度下移,不会推到屏幕中线附近。
+       blockH 把演示模式链接那一行也算进去,否则装饰球会压到链接上。 */
+    var btnBottom = 256 + 56;               /* 机台风格按钮底缘(相对 by0) */
+    var linkGap = 24;                       /* 按钮底缘 → 链接文字中线 */
+    var linkH = 30;                         /* 链接点击热区高(比文字行高略大) */
+    var linkY0 = btnBottom + linkGap;       /* 链接中线(相对 by0) */
+    var blockH = linkY0 + linkH / 2;        /* 按钮底 = 整块底 */
     var statsY = bottom - 166;              /* 统计行基线 */
     var availTop = top + 60;
     var availBot = statsY - 46;
@@ -618,6 +623,28 @@
     button(game, bx, by0 + 184, hw, 58, rankLabel, game._onOpenRank, { size: 24 });
     button(game, bx + hw + gapX, by0 + 184, hw, 58, game.muted ? '声音:关' : '声音:开', game._onToggleMute, { size: 24 });
     button(game, bx, by0 + 256, bw, 56, '机台风格 · ' + game.themeLabel(), game._onToggleTheme, { size: 23, bold: false });
+
+    /* 演示模式入口:刻意做成按钮区之外的细链接,不占主按钮位、不与风格按钮抢点击,
+     * 平时低透明度不吸引普通玩家,开启后变绿并显示当前状态。
+     * 命中区只有一行文字高度,误触概率极低。 */
+    (function () {
+      var linkY = by0 + linkY0;
+      var label = game.demoMode ? '● 演示模式已开启' : '演示模式(录屏用)';
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      font(ctx, 17, false);
+      var tw = ctx.measureText(label).width;
+      ctx.globalAlpha = game.demoMode ? 1 : 0.42;
+      ctx.fillStyle = game.demoMode ? '#8affb0' : 'rgba(255,255,255,0.9)';
+      ctx.fillText(label, W / 2, linkY);
+      ctx.restore();
+      /* 热区高度 = linkH(30px):与上方「机台风格」按钮隔 9px,
+       * 与下方装饰球带隔 18px,上下都不会误触。 */
+      game.frameButtons.push({
+        x: W / 2 - tw / 2 - 24, y: linkY - linkH / 2, w: tw + 48, h: linkH, cb: game._onDemo
+      });
+    })();
 
     ctx.textAlign = 'center';
     font(ctx, 21, false);

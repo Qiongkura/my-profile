@@ -439,6 +439,23 @@
       ui.iconButton(game, 256, game.iconRowY, 24, 'sidebar', isPlay ? game._onSidebar : null);
     }
 
+    /* 演示模式标识:右上角常驻小标签,提示本局不计入存档与排行 */
+    if (game.demoMode) {
+      ctx.save();
+      ui.rr(ctx, W - 172, game.iconRowY - 15, 140, 30, 15);
+      ctx.fillStyle = 'rgba(60,160,96,0.92)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(150,255,190,0.95)';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ui.font(ctx, 15, true);
+      ctx.fillText('演示 · 不计分', W - 102, game.iconRowY);
+      ctx.restore();
+    }
+
     /* 连中灯牌提示 */
     if (game.streak >= 2) {
       ctx.save();
