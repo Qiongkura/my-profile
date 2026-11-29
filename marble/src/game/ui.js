@@ -573,7 +573,10 @@
        旧写法按屏高比例下移(top + 内容高*0.14),屏越高留白越大,按钮堆在上半部。
        改为在「顶栏下缘」与「统计行上缘」之间取中位,中位偏移上限 150px:
        小屏接近居中,大屏适度下移,不会推到屏幕中线附近。
-       blockH 把演示模式链接那一行也算进去,否则装饰球会压到链接上。 */
+       blockH 把演示模式链接那一行也算进去,否则装饰球会压到链接上。
+
+       注意 H_MIN=1200 时(768×1024 的 iPad 就会被钳到这里)整块几乎顶满,
+       实测只剩 4px 余量 —— 所以这块区域不能再加行,新入口只能占用已有格位。 */
     var btnBottom = 256 + 56;               /* 机台风格按钮底缘(相对 by0) */
     var linkGap = 24;                       /* 按钮底缘 → 链接文字中线 */
     var linkH = 30;                         /* 链接点击热区高(比文字行高略大) */
@@ -619,9 +622,37 @@
     button(game, bx, by0 + 102, hw, 68, '玩法说明', game._onOpenHelp, { size: 28 });
     var colCount = MG.collection ? MG.collection.unlockedCount() : 0;
     button(game, bx + hw + gapX, by0 + 102, hw, 68, '图鉴 · ' + colCount + '/12', game._onOpenCollection, { size: 26 });
+
+    /* 第三行:「每日挑战 / 好友排行」各占半宽,取代原来的「排行 + 声音」。
+     * 声音原本在第三行右半,但顶部常驻图标里已经有一个音效开关(iconButton 'sound'),
+     * 功能完全重复;换掉它不损失任何能力,还腾出了每日挑战的位置 ——
+     * 比硬塞进第五行更划算(H=1200 时那一行会溢出)。
+     * 按钮里带日期与今日最好成绩,让"今天还没打/打过了"一眼可见。 */
+    (function () {
+      var dd = new Date();
+      var dateStr = (dd.getMonth() + 1) + '/' + dd.getDate();
+      var bestToday = (game.dailyBestKey === U.todayKey()) ? game.dailyBest : 0;
+      var dLabel = '每日挑战 ' + dateStr;
+      var dSub = bestToday > 0 ? ('今日最好 +' + U.fmt(bestToday)) : '20 发比手气';
+      /* 「复古街机」主题的底是奶油色,文字要用深棕;其余主题是深色底,用深灰/白 */
+      var isArcTheme = (CFG.themeName === 'arcade');
+      /* 先画空标签拿到按钮底板与热区,再自己叠两行文字
+       * (不给 button 加参数,避免影响其它调用点) */
+      button(game, bx, by0 + 184, hw, 58, '', game._onStartDaily, { size: 24 });
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      font(ctx, 21);
+      ctx.fillStyle = isArcTheme ? '#7a4a1f' : '#3a3a3a';
+      ctx.fillText(dLabel, bx + hw / 2, by0 + 184 + 20);
+      font(ctx, 14, false);
+      ctx.fillStyle = isArcTheme ? '#a8813f' : '#9a9a9a';
+      ctx.fillText(dSub, bx + hw / 2, by0 + 184 + 41);
+      ctx.restore();
+    })();
     var rankLabel = game.platform.name === 'wechat' ? '好友排行' : '生涯战绩';
-    button(game, bx, by0 + 184, hw, 58, rankLabel, game._onOpenRank, { size: 24 });
-    button(game, bx + hw + gapX, by0 + 184, hw, 58, game.muted ? '声音:关' : '声音:开', game._onToggleMute, { size: 24 });
+    button(game, bx + hw + gapX, by0 + 184, hw, 58, rankLabel, game._onOpenRank, { size: 24 });
+
     button(game, bx, by0 + 256, bw, 56, '机台风格 · ' + game.themeLabel(), game._onToggleTheme, { size: 23, bold: false });
 
     /* 演示模式入口:刻意做成按钮区之外的细链接,不占主按钮位、不与风格按钮抢点击,
@@ -891,9 +922,12 @@
     ctx.fillText(isWx ? '微信好友排行榜' : '生涯战绩看板', W / 2, cy + 48);
 
     if (isWx) {
-      var tabW = 240, tabH = 46;
-      button(game, W / 2 - tabW - 10, cy + 80, tabW, tabH, '单次最高', game._onRankTabBest, { primary: game.rankTab === 'best_win', size: 22 });
-      button(game, W / 2 + 10, cy + 80, tabW, tabH, '玩具球榜', game._onRankTabPrizes, { primary: game.rankTab === 'total_prizes', size: 22 });
+      /* 三个榜并排:tab 宽度收到 168,否则 660 宽的卡片放不下第三块 */
+      var tabW = 168, tabH = 46, tabGap = 10;
+      var tabX0 = W / 2 - (tabW * 3 + tabGap * 2) / 2;
+      button(game, tabX0, cy + 80, tabW, tabH, '单次最高', game._onRankTabBest, { primary: game.rankTab === 'best_win', size: 21 });
+      button(game, tabX0 + tabW + tabGap, cy + 80, tabW, tabH, '玩具球榜', game._onRankTabPrizes, { primary: game.rankTab === 'total_prizes', size: 21 });
+      button(game, tabX0 + (tabW + tabGap) * 2, cy + 80, tabW, tabH, '今日挑战', game._onRankTabDaily, { primary: game.rankTab === 'daily_best', size: 21 });
 
       var bx = cx + 30, by = cy + 144, boxW = cw - 60, boxH = ch - 300;
       rr(ctx, bx, by, boxW, boxH, 18);
@@ -904,22 +938,42 @@
       ctx.stroke();
 
       game._rankBox = { x: bx, y: by, w: boxW, h: boxH };
-      var sc = game.platform.getSharedCanvas();
-      if (sc && sc.width > 0 && sc.height > 0) {
-        ctx.save();
-        rr(ctx, bx, by, boxW, boxH, 18);
-        ctx.clip();
-        ctx.drawImage(sc, bx, by, boxW, boxH);
-        ctx.restore();
-      } else {
-        font(ctx, 22, false);
+      if (game.rankAuth === 'denied') {
+        /* 没授权时不要再画"暂无好友成绩" —— 那句话会让人以为真没人玩。
+         * 明确告诉他是授权的问题,并给一个能点的救急入口。 */
+        font(ctx, 24, false);
+        ctx.fillStyle = INK;
+        ctx.fillText('还没开启好友授权', W / 2, by + boxH / 2 - 52);
+        font(ctx, 20, false);
         ctx.fillStyle = SUB;
-        ctx.fillText('正在读取好友战绩...', W / 2, by + boxH / 2);
+        ctx.fillText('开启后就能看到微信好友的成绩', W / 2, by + boxH / 2 - 14);
+        ctx.fillText('授权只用于读取排名,不会获取其他信息', W / 2, by + boxH / 2 + 14);
+        button(game, W / 2 - 120, by + boxH / 2 + 48, 240, 56, '去开启', game._onFriendAuth, { primary: true, size: 26 });
+      } else {
+        var sc = game.platform.getSharedCanvas();
+        if (sc && sc.width > 0 && sc.height > 0) {
+          ctx.save();
+          rr(ctx, bx, by, boxW, boxH, 18);
+          ctx.clip();
+          ctx.drawImage(sc, bx, by, boxW, boxH);
+          ctx.restore();
+        } else {
+          font(ctx, 22, false);
+          ctx.fillStyle = SUB;
+          ctx.fillText(game.rankAuth === 'ok' ? '正在读取好友战绩...' : '正在请求授权...',
+            W / 2, by + boxH / 2);
+        }
       }
 
       font(ctx, 21, false);
       ctx.fillStyle = BODY;
-      ctx.fillText('我的纪录: 最大单次 +' + U.fmt(game.bestWin) + '   ·   累计玩具球 ×' + game.prizeBallsTotal, W / 2, cy + ch - 122);
+      if (game.rankTab === 'daily_best') {
+        /* 今日榜按"当天某一局的总赢取"排,不写清楚会被当成单次最高来比 */
+        var dbTxt = game.dailyBest > 0 ? ('今日最好 +' + U.fmt(game.dailyBest) + ' 颗') : '今日还没打';
+        ctx.fillText('我的纪录: ' + dbTxt + '   ·   每日 20 发比手气', W / 2, cy + ch - 122);
+      } else {
+        ctx.fillText('我的纪录: 最大单次 +' + U.fmt(game.bestWin) + '   ·   累计玩具球 ×' + game.prizeBallsTotal, W / 2, cy + ch - 122);
+      }
     } else {
       game._rankBox = null;
       font(ctx, 19, false);
@@ -1055,10 +1109,22 @@
     ctx.fillStyle = 'rgba(25,22,18,0.5)';
     ctx.fillRect(0, 0, W, H);
 
-    var compact = H < 1400;
+    var isDaily = (game.mode === 'daily');
     var hasNew = game.roundNewItems && game.roundNewItems.length > 0;
+    var hasShot = !!(game.bestShot && game.bestShot.n > 1);
+    /* 卡片高度按内容算,不再按屏高写死两个魔法数。
+     * 写死版本在每日挑战上会多出约 200px 空白(每日没有续命/分享按钮,
+     * 主指标也少一行),看起来像内容没加载完。 */
     var cw = 620;
-    var ch = (compact ? 610 : 660) + (hasNew ? 34 : 0);
+    var blockH = isDaily ? 344 : 356;             /* 主指标区 + 两行副信息 */
+    if (hasNew) blockH += 38;
+    if (hasShot) blockH += 34;
+    var btnH = 0;
+    if (hasShot && game.bestShot.gain >= 8) btnH += 52 + 12;
+    if (!isDaily && !game.revivedThisRound) btnH += 68 + 14;
+    if (game.platform.isMinigame && !isDaily) btnH += 56 + 14;
+    btnH += 68;                                   /* 最后一个主按钮 */
+    var ch = blockH + btnH + 40;                  /* 40 = 顶部/底部留白 */
     var cx = W / 2 - cw / 2, cy = H / 2 - ch / 2;
     card(ctx, cx, cy, cw, ch, 30);
 
@@ -1066,41 +1132,78 @@
     ctx.textBaseline = 'middle';
     font(ctx, 38);
     ctx.fillStyle = INK;
-    ctx.fillText('弹珠用完啦', W / 2, cy + 68);
+    ctx.fillText(isDaily ? '今日挑战结束' : '弹珠用完啦', W / 2, cy + 68);
 
     font(ctx, 24, false);
     ctx.fillStyle = SUB;
     ctx.fillText('发射 ' + game.launched + ' 次 · 中奖 ' + game.wins + ' 次', W / 2, cy + 126);
-    font(ctx, 60);
-    ctx.fillStyle = ACCENT;
-    ctx.fillText('最大单次 +' + U.fmt(game.lastEarned), W / 2, cy + 190);
 
-    font(ctx, 25, false);
-    ctx.fillStyle = BODY;
-    ctx.fillText('玩具球 ×' + game.prizeBalls + '    礼品卡 ×' + game.giftCards, W / 2, cy + 258);
-    font(ctx, 24, false);
-    ctx.fillStyle = SUB;
-    ctx.fillText('最大单次纪录  +' + U.fmt(game.bestWin), W / 2, cy + 306);
-    if (game.newRecord) {
-      var bw2 = 104, bh2 = 38;
-      rr(ctx, W / 2 + 118, cy + 306 - bh2 / 2, bw2, bh2, bh2 / 2);
+    if (isDaily) {
+      /* 每日挑战主指标是"本局总赢取"。单发最大收益对每日成绩没有意义,
+       * 摆在那里反而会让人误以为那是排名依据,所以整块换成总收益。 */
+      font(ctx, 60);
       ctx.fillStyle = ACCENT;
-      ctx.fill();
-      font(ctx, 20, false);
-      ctx.fillStyle = '#fff';
-      ctx.fillText('新纪录', W / 2 + 170, cy + 306);
+      ctx.fillText('共赢 +' + U.fmt(game.runEarned), W / 2, cy + 190);
+      font(ctx, 24, false);
+      ctx.fillStyle = SUB;
+      var bestLine = '今日最好 +' + U.fmt(game.dailyBest);
+      ctx.fillText(bestLine, W / 2, cy + 240);
+      if (game.dailyNewRecord) {
+        var nbw = 104, nbh = 38;
+        rr(ctx, W / 2 + 118, cy + 240 - nbh / 2, nbw, nbh, nbh / 2);
+        ctx.fillStyle = ACCENT;
+        ctx.fill();
+        font(ctx, 20, false);
+        ctx.fillStyle = '#fff';
+        ctx.fillText('新纪录', W / 2 + 170, cy + 240);
+      }
+      font(ctx, 23, false);
+      ctx.fillStyle = BODY;
+      ctx.fillText('玩具球 ×' + game.prizeBalls + '    礼品卡 ×' + game.giftCards, W / 2, cy + 296);
+    } else {
+      font(ctx, 60);
+      ctx.fillStyle = ACCENT;
+      ctx.fillText('最大单次 +' + U.fmt(game.lastEarned), W / 2, cy + 190);
+
+      font(ctx, 25, false);
+      ctx.fillStyle = BODY;
+      ctx.fillText('玩具球 ×' + game.prizeBalls + '    礼品卡 ×' + game.giftCards, W / 2, cy + 258);
+      font(ctx, 24, false);
+      ctx.fillStyle = SUB;
+      ctx.fillText('最大单次纪录  +' + U.fmt(game.bestWin), W / 2, cy + 306);
+      if (game.newRecord) {
+        var bw2 = 104, bh2 = 38;
+        rr(ctx, W / 2 + 118, cy + 306 - bh2 / 2, bw2, bh2, bh2 / 2);
+        ctx.fillStyle = ACCENT;
+        ctx.fill();
+        font(ctx, 20, false);
+        ctx.fillStyle = '#fff';
+        ctx.fillText('新纪录', W / 2 + 170, cy + 306);
+      }
     }
 
-    var by = cy + 356;
+    var by = cy + (isDaily ? 344 : 356);
     if (hasNew) {
       font(ctx, 21);
       ctx.fillStyle = '#d97b14';
       ctx.fillText('★ 新解锁图鉴: ' + game.roundNewItems.slice(0, 2).join('、'), W / 2, by);
       by += 38;
     }
+    /* 精彩一球:只在本局单发收益 ≥ 8 颗时出现 —— 太小的球回放没意思,
+     * 而且会诱导每局都点,反而稀释了这个按钮的分量。 */
+    if (hasShot) {
+      font(ctx, 20, false);
+      ctx.fillStyle = SUB;
+      ctx.fillText('本局最精彩的一球:×' + game.bestShot.mult + ' 落洞 +' + U.fmt(game.bestShot.gain) + ' 颗', W / 2, by);
+      by += 34;
+    }
 
     var bw = 420, bh = 68, bx = W / 2 - bw / 2;
-    if (!game.revivedThisRound) {
+    if (hasShot && game.bestShot.gain >= 8) {
+      button(game, bx, by, bw, 52, '▶ 回看这一球', game._onReplayShot, { size: 24 });
+      by += 52 + 12;
+    }
+    if (!isDaily && !game.revivedThisRound) {
       var reviveN = CFG.ads ? CFG.ads.reviveBalls : 12;
       var rLabel;
       if (game.canReviveWithAd && game.canReviveWithAd()) {
@@ -1113,11 +1216,141 @@
       button(game, bx, by, bw, bh, rLabel, game._onRevive, { primary: true, size: 28 });
       by += bh + 14;
     }
-    if (game.platform.isMinigame) {
+    if (game.platform.isMinigame && !isDaily) {
       button(game, bx, by, bw, 56, '分享给好友', game._onShare, { size: 24 });
       by += 56 + 14;
     }
-    button(game, bx, by, bw, bh, '再来一局(补20颗)', game._onRestart, { primary: !!game.revivedThisRound, size: 29 });
+    button(game, bx, by, bw, bh,
+      isDaily ? '再挑战一次' : '再来一局(补20颗)',
+      game._onRestart, { primary: isDaily || !!game.revivedThisRound, size: 29 });
+  }
+
+  /* ================= 精彩一球回放 =================
+   *
+   * 直接把轨迹画在机台上:不重建物理、不重放音效,只按时间推进一个点在折线上跑。
+   * 这样回放必然是"这球当时的样子",不会被后来改过的物理参数影响。 */
+  function renderReplay(game) {
+    var ctx = game.ctx;
+    var W = game.view.W, H = game.view.H;
+    var shot = game.bestShot;
+    if (!shot || !shot.n) return;
+
+    /* 用当前棋盘的机台当背景,但轨迹坐标属于旧棋盘 —— 只画轨迹本身与落洞高亮,
+     * 不去对齐钉子,避免"球穿钉子"的视觉错误。 */
+    ctx.fillStyle = 'rgba(20,18,15,0.72)';
+    ctx.fillRect(0, 0, W, H);
+
+    var ui = MG.ui;
+    var cw = 660;
+    /* 卡片高度固定,内部四块自上排下来:
+     *   标题 64 / 副标题 100 / 回放面板 130..(h-170) / 进度条 h-138 / 按钮 h-104
+     * 面板与进度条之间留 24px,进度条与按钮之间留 18px,按钮下留 40px。 */
+    var chh = 700;
+    var cx = W / 2 - cw / 2, cy = H / 2 - chh / 2;
+    card(ctx, cx, cy, cw, chh, 28);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    font(ctx, 30);
+    ctx.fillStyle = INK;
+    ctx.fillText('精彩一球', W / 2, cy + 54);
+    font(ctx, 21, false);
+    ctx.fillStyle = SUB;
+    ctx.fillText('×' + shot.mult + '  ·  落洞 +' + U.fmt(shot.gain) + ' 颗', W / 2, cy + 94);
+
+    /* 回放区:把轨迹按包围盒等比缩放塞进面板里。
+     * 包围盒必须把落洞点也算进去 —— 正常数据下最后一个轨迹点在洞里,
+     * 但采样是 1/30s 定时,极端情况下轨迹可能比洞口少一截,
+     * 那时若不并进洞口,红色高亮就会被缩放到画面外。 */
+    var vx0 = cx + 34, vy0 = cy + 120, vw = cw - 68, vh = chh - 130 - 170;
+    var minX = shot.holeCx, maxX = shot.holeCx;
+    var minY = shot.floorY - 40, maxY = shot.floorY - 12;
+    var k;
+    for (k = 0; k < shot.n; k++) {
+      var px = shot.path[k * 2], py = shot.path[k * 2 + 1];
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    /* 包围盒至少给 120×120,避免一条直线轨迹被放大到失真 */
+    var spanX = Math.max(120, maxX - minX);
+    var spanY = Math.max(120, maxY - minY);
+    var sc = Math.min(vw / spanX, vh / spanY) * 0.92;
+    var offX = vx0 + vw / 2 - (minX + maxX) / 2 * sc;
+    var offY = vy0 + vh / 2 - (minY + maxY) / 2 * sc;
+
+    ctx.save();
+    ui.rr(ctx, vx0, vy0, vw, vh, 18);
+    ctx.fillStyle = 'rgba(40,38,34,0.9)';
+    ctx.fill();
+    ctx.clip();
+
+    /* 整条轨迹的淡影 */
+    ctx.beginPath();
+    ctx.moveTo(offX + shot.path[0] * sc, offY + shot.path[1] * sc);
+    for (k = 1; k < shot.n; k++) {
+      ctx.lineTo(offX + shot.path[k * 2] * sc, offY + shot.path[k * 2 + 1] * sc);
+    }
+    ctx.strokeStyle = 'rgba(255,209,102,0.28)';
+    ctx.lineWidth = 3;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    /* 已播放的部分:亮线 + 球头 */
+    var t = shot.n > 1 ? (game.replayT || 0) : 1;
+    var prog = U.clamp(t, 0, 1) * (shot.n - 1);
+    var whole = Math.floor(prog);
+    var frac = prog - whole;
+    ctx.beginPath();
+    ctx.moveTo(offX + shot.path[0] * sc, offY + shot.path[1] * sc);
+    for (k = 1; k <= whole; k++) {
+      ctx.lineTo(offX + shot.path[k * 2] * sc, offY + shot.path[k * 2 + 1] * sc);
+    }
+    var hx, hy;
+    if (whole >= shot.n - 1) {
+      hx = shot.path[(shot.n - 1) * 2];
+      hy = shot.path[(shot.n - 1) * 2 + 1];
+    } else {
+      hx = U.lerp(shot.path[whole * 2], shot.path[(whole + 1) * 2], frac);
+      hy = U.lerp(shot.path[whole * 2 + 1], shot.path[(whole + 1) * 2 + 1], frac);
+      ctx.lineTo(offX + hx * sc, offY + hy * sc);
+    }
+    ctx.strokeStyle = '#ffd166';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    /* 落洞高亮 */
+    var hcx = offX + shot.holeCx * sc;
+    var hcy = offY + (shot.floorY - 26) * sc;
+    var pulse = 0.6 + 0.4 * Math.sin((game.time || 0) * 5);
+    ui.drawGlow(ctx, hcx, hcy, 46 * pulse, 30 * pulse, C.holeLit, 0.8, game.platform);
+    ctx.beginPath();
+    ctx.ellipse(hcx, hcy, 26, 12, 0, 0, U.TAU);
+    ctx.fillStyle = C.holeLit;
+    ctx.fill();
+
+    /* 球头 */
+    var tints = C.marbleTints;
+    ui.drawMarble(ctx, offX + hx * sc, offY + hy * sc, 15, tints[0], game, (game.replayT || 0) * 9, null);
+    ctx.restore();
+
+    /* 进度条:面板下缘留 24px,再下面 18px 才是按钮 */
+    var pbX = cx + 70, pbW = cw - 140, pbY = vy0 + vh + 24;
+    ui.rr(ctx, pbX, pbY, pbW, 8, 4);
+    ctx.fillStyle = 'rgba(0,0,0,0.08)';
+    ctx.fill();
+    ui.rr(ctx, pbX, pbY, pbW * U.clamp(t, 0, 1), 8, 4);
+    ctx.fillStyle = ACCENT;
+    ctx.fill();
+
+    var bw = 300, bh = 62, bx = W / 2 - bw / 2;
+    var by = pbY + 8 + 18;
+    if (!game.replayDone) {
+      button(game, bx, by, bw, bh, '跳过', game._onReplayDone, { size: 26 });
+    } else {
+      button(game, bx, by, bw, bh, '返回结算', game._onReplayDone, { primary: true, size: 26 });
+    }
   }
 
   MG.ui = {
@@ -1136,6 +1369,7 @@
     renderCollection: renderCollection,
     renderRank: renderRank,
     renderPause: renderPause,
-    renderResult: renderResult
+    renderResult: renderResult,
+    renderReplay: renderReplay
   };
 })(typeof GameGlobal !== 'undefined' ? GameGlobal : (typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this)));

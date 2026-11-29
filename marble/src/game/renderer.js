@@ -434,6 +434,29 @@
     /* ---- 背板:LED 数值 + 暂停按钮 ---- */
     drawSeg(game, 'bank', game._ledBank, String(game.bank));
     drawSeg(game, 'tier', game._ledTier, '×' + game.tier().mult);
+
+    /* 每日挑战:剩余发数是这一局唯一的结束条件,必须常驻可见。
+     * 不占用两个数码管 —— 它们的底框和「弹珠库/倍率」标签是烘焙在背景里的,
+     * 改内容会让标签与新含义对不上;这里挂在洞口带正上方靠右的空白处
+     * (左边是弹道箭头,中间是钉子区,右下这块原本就空着)。 */
+    if (game.mode === 'daily' && game.dailyShots >= 0 && game.state !== 'replay') {
+      var shotsLeft = Math.max(0, game.dailyShots - game.launched);
+      ctx.save();
+      var chipW = 148, chipH = 32;
+      var chipX = W - 21 - chipW - 24;
+      /* 洞口带高约 46px(floorY-46 处是洞的上沿),牌子挂在其上方 20px,
+       * 不压住最右侧几个洞的亮灯。 */
+      var chipY = b.floorY - CFG.pockets.capOff - chipH - 20;
+      ui.rr(ctx, chipX, chipY, chipW, chipH, chipH / 2);
+      ctx.fillStyle = shotsLeft <= 3 ? 'rgba(232,53,46,0.94)' : 'rgba(40,36,30,0.8)';
+      ctx.fill();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ui.font(ctx, 17);
+      ctx.fillStyle = '#fff';
+      ctx.fillText('剩 ' + shotsLeft + ' / ' + game.dailyShots + ' 发', chipX + chipW / 2, chipY + chipH / 2);
+      ctx.restore();
+    }
     ui.iconButton(game, 206, game.iconRowY, 24, 'pause', isPlay ? game._onPause : null);
     if (p.name === 'douyin') {
       ui.iconButton(game, 256, game.iconRowY, 24, 'sidebar', isPlay ? game._onSidebar : null);
@@ -456,20 +479,30 @@
       ctx.restore();
     }
 
-    /* 连中灯牌提示 */
+    /* 连中灯牌提示
+     * 连中达到奖励阈值(默认 3)后,灯牌变成金色并显示「+2/发」,
+     * 让玩家知道当前每次中奖都在多拿珠子 —— 否则奖励是隐形的,感觉不到。 */
     if (game.streak >= 2) {
+      var sCfg2 = CFG.streak || {};
+      var sMin2 = sCfg2.minStreak || 3;
+      var sOn = game.streak >= sMin2;
       ctx.save();
-      ui.rr(ctx, 300, 164, 118, 28, 14);
-      ctx.fillStyle = NEON ? 'rgba(0,229,255,0.22)' : 'rgba(232,53,46,0.16)';
+      var bw2 = sOn ? 168 : 118;
+      ui.rr(ctx, 359 - bw2 / 2, 164, bw2, 28, 14);
+      ctx.fillStyle = sOn
+        ? 'rgba(255,190,60,0.26)'
+        : (NEON ? 'rgba(0,229,255,0.22)' : 'rgba(232,53,46,0.16)');
       ctx.fill();
-      ctx.strokeStyle = C.ledRed;
+      ctx.strokeStyle = sOn ? '#ffb400' : C.ledRed;
       ctx.lineWidth = 1.5;
       ctx.stroke();
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ui.font(ctx, 15);
-      ctx.fillStyle = C.ledRed;
-      ctx.fillText('🔥 ' + game.streak + '连中', 359, 179);
+      ctx.fillStyle = sOn ? '#c98a00' : C.ledRed;
+      ctx.fillText(sOn
+        ? '🔥 ' + game.streak + '连中 · 每发+' + (sCfg2.bonusBalls || 2)
+        : '🔥 ' + game.streak + '连中', 359, 179);
       ctx.restore();
     }
 

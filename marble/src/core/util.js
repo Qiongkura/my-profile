@@ -31,6 +31,15 @@
   function easeOut(t) { t = clamp(t, 0, 1); return 1 - Math.pow(1 - t, 3); }
   function easeIn(t) { t = clamp(t, 0, 1); return t * t * t; }
 
+  /* 本地日期键 YYYY-MM-DD(每日挑战/每日补给都按它判"是不是新的一天")。
+   * 用本地时间而不是 UTC:玩家眼里的"今天"是自己的时区。 */
+  function todayKey() {
+    var d = new Date();
+    var m = d.getMonth() + 1;
+    var day = d.getDate();
+    return d.getFullYear() + '-' + (m < 10 ? '0' + m : m) + '-' + (day < 10 ? '0' + day : day);
+  }
+
   MG.util = {
     TAU: TAU,
     clamp: clamp,
@@ -42,6 +51,7 @@
     fmt: fmt,
     mulberry32: mulberry32,
     easeOut: easeOut,
-    easeIn: easeIn
+    easeIn: easeIn,
+    todayKey: todayKey
   };
 })(typeof GameGlobal !== 'undefined' ? GameGlobal : (typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this)));

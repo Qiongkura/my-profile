@@ -26,6 +26,11 @@
     this.wallSndT = 0;
     this.trail = [];
     this.trailT = 0;
+    /* 轨迹录制:扁平的 [x0,y0,x1,y1,...],只在需要回放的球上开启。
+     * 用扁平数组而不是 {x,y} 对象,是为了避免一颗球几百个临时对象
+     * 在移动端反复触发 GC。null 表示这颗球不录。 */
+    this.path = null;
+    this.pathN = 0;      /* 已录点数 */
   }
 
   MG.entities = { Marble: Marble };

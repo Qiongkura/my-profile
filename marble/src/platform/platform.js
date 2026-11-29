@@ -488,17 +488,131 @@
       }
     };
 
-    /* ---------- 微信云托管排行榜 & 开放数据域桥接 ---------- */
-    api.uploadScore = function (bestWin, totalPrizes) {
-      if (name !== 'wechat' || !wx.setUserCloudStorage) return;
+    /* ---------- 微信云托管排行榜 & 开放数据域桥接 ----------
+     *
+     * 上报策略(这几点都是被"好友榜一片空白"逼出来的):
+     *   1. 失败要重试。setUserCloudStorage 是异步的,网络抖动一次成绩就没了,
+     *      而这类上报没有用户可见的失败提示,丢了玩家也不知道。
+     *   2. 只在数值变大时才写。微信的 KV 是按 key 覆盖的,但主题/图鉴等页面
+     *      会频繁触发上报,每次都写一遍既费流量又容易撞频率限制。
+     *   3. 记录已上报的最高值,避免"这局打得烂把历史最好成绩覆盖掉"的错觉。
+     *      (微信服务端其实不会降,但本地记一份便于判断要不要发请求。) */
+    var _lastUpload = { best_win: -1, total_prizes: -1, daily_best: -1 };
+    var _dailyStamp = '';   /* _lastUpload.daily_best 对应的日期 */
+
+    function dailyToday() {
+      var d = new Date();
+      var m = d.getMonth() + 1;
+      var day = d.getDate();
+      return d.getFullYear() + '-' + (m < 10 ? '0' + m : m) + '-' + (day < 10 ? '0' + day : day);
+    }
+
+    /* 每日榜的值必须带日期戳("2026-11-29|37")。
+     * 只存分数的话,昨天的成绩在新的一天仍然挂在「今日」榜上,
+     * 而玩家今天不一定会再打一盘去把它覆盖掉。 */
+    function encodeDaily(score, stamp) { return stamp + '|' + score; }
+
+    function decodeDaily(raw) {
+      var s = String(raw == null ? '' : raw);
+      var bar = s.indexOf('|');
+      if (bar < 0) return { stamp: '', score: Number(s) | 0 };
+      return { stamp: s.slice(0, bar), score: Number(s.slice(bar + 1)) | 0 };
+    }
+
+    function pushKV(list, retry) {
+      if (!list.length) return;
       try {
         wx.setUserCloudStorage({
-          KVDataList: [
-            { key: 'best_win', value: String(bestWin | 0) },
-            { key: 'total_prizes', value: String(totalPrizes | 0) }
-          ]
+          KVDataList: list,
+          success: function () {
+            for (var i = 0; i < list.length; i++) {
+              var k = list[i].key;
+              var v;
+              if (k === 'daily_best') {
+                var dec = decodeDaily(list[i].value);
+                if (dec.stamp !== _dailyStamp) continue;
+                v = dec.score;
+              } else {
+                v = Number(list[i].value) | 0;
+              }
+              if (v > (_lastUpload[k] || 0)) _lastUpload[k] = v;
+            }
+          },
+          fail: function () {
+            /* 只重试一次:避免断网时无限循环打满调用次数 */
+            if (retry > 0) {
+              setTimeout(function () { pushKV(list, retry - 1); }, 800);
+            }
+          }
         });
-      } catch (e) { /* ignore */ }
+      } catch (e) { /* 老版本基础库没有该 API,忽略 */ }
+    }
+
+    /* 跨天时昨天的基准作废:今天的分数即使比昨天低也要重新上报 */
+    function rollDailyStamp() {
+      var stamp = dailyToday();
+      if (stamp !== _dailyStamp) {
+        _dailyStamp = stamp;
+        _lastUpload.daily_best = -1;
+      }
+      return stamp;
+    }
+
+    /* 组装请求体:只有比"已上报值"更大的项才发出去。
+     * 每日成绩额外要求 > 0 —— 0 代表"今天还没打过",写上去只会污染榜单。 */
+    function buildList(bw, tp, db, stamp) {
+      var list = [];
+      if (bw > (_lastUpload.best_win || 0)) list.push({ key: 'best_win', value: String(bw) });
+      if (tp > (_lastUpload.total_prizes || 0)) list.push({ key: 'total_prizes', value: String(tp) });
+      if (db > 0 && db > (_lastUpload.daily_best || 0) && stamp) {
+        list.push({ key: 'daily_best', value: encodeDaily(db, stamp) });
+      }
+      return list;
+    }
+
+    api.uploadScore = function (bestWin, totalPrizes, dailyBest) {
+      if (name !== 'wechat' || !wx.setUserCloudStorage) return;
+      var stamp = rollDailyStamp();
+      pushKV(buildList(Number(bestWin) | 0, Number(totalPrizes) | 0, Number(dailyBest) | 0, stamp), 1);
+    };
+
+    /* 首次进游戏时把本地历史成绩同步上去。
+     * 不补报的话,老玩家升级后只要没打出更好的成绩,好友榜里就一直缺他。
+     *
+     * 但不能无条件覆盖:setUserCloudStorage 是直接写的,不是取 max。
+     * 玩家在 A 机上打到 800,换 B 机(本地存档只有 500)一进来就补报 500,
+     * 榜上的 800 就被打回去了。所以先读自己在云端的既有值当基准,
+     * 只推"本地更大"的那部分。读不到(接口不可用/失败)再退回直接补报。 */
+    api.syncAllScores = function (bestWin, totalPrizes, dailyBest) {
+      if (name !== 'wechat' || !wx.setUserCloudStorage) return;
+      var stamp = rollDailyStamp();
+      var bw = Number(bestWin) | 0;
+      var tp = Number(totalPrizes) | 0;
+      var db = Number(dailyBest) | 0;
+      var fallback = function () { pushKV(buildList(bw, tp, db, stamp), 1); };
+      if (typeof wx.getUserCloudStorage !== 'function') { fallback(); return; }
+      try {
+        wx.getUserCloudStorage({
+          keyList: ['best_win', 'total_prizes', 'daily_best'],
+          success: function (res) {
+            var kv = (res && res.KVDataList) || [];
+            for (var i = 0; i < kv.length; i++) {
+              var k = kv[i].key;
+              var remote;
+              if (k === 'daily_best') {
+                var dec = decodeDaily(kv[i].value);
+                /* 云端存的是前一天的每日成绩时不算数 */
+                remote = dec.stamp === stamp ? dec.score : 0;
+              } else {
+                remote = Number(kv[i].value) | 0;
+              }
+              if (remote > (_lastUpload[k] || 0)) _lastUpload[k] = remote;
+            }
+            fallback();
+          },
+          fail: fallback
+        });
+      } catch (e) { fallback(); }
     };
 
     api.postOpenData = function (msg) {
@@ -511,6 +625,58 @@
         }
       } catch (e) { /* ignore */ }
       return false;
+    };
+
+    /* ---------- 好友榜授权 ----------
+     *
+     * 微信好友榜不是"登录"问题,而是 scope.WxFriendInteraction 授权:
+     *   - wx.getFriendCloudStorage 需要这个 scope,不授权就拉不到任何好友数据
+     *     (返回空数组,画面上就是"暂无好友成绩" —— 看起来像没人玩,其实是没授权)
+     *   - 只有主域能调 wx.authorize;开放数据域里没有这个接口
+     *   - 一旦授权或拒绝都会被记住,直到用户删除小程序,所以不必每次问
+     *
+     * 策略:进排行页时先查 getSetting,没授权才弹窗。不放在启动时,
+     * 一上来就要朋友信息容易直接被拒。 */
+    api.friendScope = 'scope.WxFriendInteraction';
+
+    api.ensureFriendAuth = function (cb) {
+      cb = cb || function () { };
+      if (name !== 'wechat' || !wx.authorize) { cb('unsupported'); return; }
+      var ask = function () {
+        wx.authorize({
+          scope: 'scope.WxFriendInteraction',
+          success: function () { cb('ok'); },
+          /* 用户点拒绝 / 之前拒过:不要反复弹,引导去设置页自己开 */
+          fail: function () { cb('denied'); }
+        });
+      };
+      if (!wx.getSetting) { ask(); return; }
+      try {
+        wx.getSetting({
+          success: function (res) {
+            var au = (res && res.authSetting) || {};
+            var st = au['scope.WxFriendInteraction'];
+            if (st === true) cb('ok');
+            else if (st === false) cb('denied');
+            else ask();
+          },
+          fail: ask
+        });
+      } catch (e) { ask(); }
+    };
+
+    /* 被拒过的用户只能自己进设置页打开,给个入口 */
+    api.openFriendAuthSetting = function (cb) {
+      cb = cb || function () { };
+      if (name !== 'wechat' || !wx.openSetting) { cb(false); return; }
+      try {
+        wx.openSetting({
+          success: function (res) {
+            cb(!!(res && res.authSetting && res.authSetting['scope.WxFriendInteraction']));
+          },
+          fail: function () { cb(false); }
+        });
+      } catch (e) { cb(false); }
     };
 
     api.getSharedCanvas = function () {

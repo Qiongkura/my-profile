@@ -9,11 +9,40 @@
   var ctx = sharedCanvas.getContext('2d');
   var avatarCache = {};
   var rawFriends = [];
+  var rawSelf = null;          /* 自己在好友列表里的条目(可能没有) */
   var activeTab = 'best_win';
   var scrollY = 0;
   var viewW = 600;
   var viewH = 520;
   var visible = false;
+  var loading = true;          /* 首次拉取未完成:此时不要显示"暂无好友" */
+
+  /* 三个榜单的元信息:单位、是否加正号、空态文案 */
+  var TABS = {
+    best_win: { unit: ' 颗', plus: true, empty: '暂无好友成绩，快转发挑战好友吧！' },
+    total_prizes: { unit: ' 球', plus: false, empty: '暂无好友成绩，快转发挑战好友吧！' },
+    daily_best: { unit: ' 颗', plus: true, empty: '今天还没有好友完成每日挑战' }
+  };
+  function tabMeta() { return TABS[activeTab] || TABS.best_win; }
+
+  /* 今天的日期键,必须与主域 util.todayKey 的格式完全一致。
+   * 开放数据域是独立 JS 环境,拿不到主域的 MG.util,只能各写一份。 */
+  function todayKey() {
+    var d = new Date();
+    var m = d.getMonth() + 1;
+    var day = d.getDate();
+    return d.getFullYear() + '-' + (m < 10 ? '0' + m : m) + '-' + (day < 10 ? '0' + day : day);
+  }
+
+  /* 每日成绩编码为 "2026-11-29|37",不是今天的就当作没有成绩 */
+  function parseDaily(raw) {
+    var s = String(raw == null ? '' : raw);
+    var bar = s.indexOf('|');
+    if (bar < 0) return 0;                       /* 旧格式没有日期,无法判断归属 */
+    if (s.slice(0, bar) !== todayKey()) return 0;
+    var n = Number(s.slice(bar + 1));
+    return isNaN(n) ? 0 : (n | 0);
+  }
 
   function parseScore(kvList, key) {
     if (!kvList || !kvList.length) return 0;
@@ -21,6 +50,7 @@
       if (kvList[i].key === key) {
         var raw = kvList[i].value;
         if (raw == null || raw === '') return 0;
+        if (key === 'daily_best') return parseDaily(raw);
         var n = Number(raw);
         if (!isNaN(n)) return n | 0;
         try {
@@ -74,18 +104,33 @@
       list.push({
         nick: u.nickname || '弹珠玩家',
         avatar: u.avatarUrl || '',
-        score: sc
+        score: sc,
+        /* 微信返回里 isSelf 用于标记自己那一行 */
+        self: !!u.isSelf,
+        openid: u.openid || ''
       });
       if (u.avatarUrl) loadAvatar(u.avatarUrl);
     }
-    list.sort(function (a, b) { return b.score - a.score; });
+    /* 分数相同按昵称排,保证名次稳定(否则每次拉取顺序都变,用户会觉得在跳) */
+    list.sort(function (a, b) {
+      if (b.score !== a.score) return b.score - a.score;
+      return String(a.nick) < String(b.nick) ? -1 : 1;
+    });
 
-    if (!list.length) {
+    /* 全是 0 分等于这个榜还没有任何成绩(今日榜尤其常见:好友今天都没打)。
+     * 这时画一整列「—」会让人以为加载失败了,直接给空态文案。 */
+    var anyScore = false;
+    for (i = 0; i < list.length; i++) {
+      if (list[i].score > 0) { anyScore = true; break; }
+    }
+
+    if (!list.length || !anyScore) {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.font = '22px sans-serif';
       ctx.fillStyle = '#9a9a9a';
-      ctx.fillText('暂无好友成绩，快转发挑战好友吧！', viewW / 2, viewH / 2);
+      /* 拉取还没回来时显示"读取中",否则首次进入会先闪一下"暂无好友" */
+      ctx.fillText(loading ? '正在读取好友战绩…' : tabMeta().empty, viewW / 2, viewH / 2);
       return;
     }
 
@@ -103,10 +148,11 @@
       if (ry + rowH < 0 || ry > viewH) continue;
 
       rr(12, ry, viewW - 24, rowH, 16);
-      ctx.fillStyle = '#ffffff';
+      /* 自己那一行用暖色底,方便一眼找到 */
+      ctx.fillStyle = row.self ? '#fff8ec' : '#ffffff';
       ctx.fill();
-      ctx.strokeStyle = 'rgba(0,0,0,0.06)';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = row.self ? 'rgba(232,85,63,0.35)' : 'rgba(0,0,0,0.06)';
+      ctx.lineWidth = row.self ? 2 : 1;
       ctx.stroke();
 
       /* 名次徽章 */
@@ -139,28 +185,36 @@
       var nick = row.nick.length > 9 ? row.nick.slice(0, 9) + '…' : row.nick;
       ctx.fillText(nick, 136, ry + rowH / 2);
 
-      /* 分数 */
+      /* 分数:0 分显示成「—」,避免一堆 0 分并列看不出差距 */
+      var meta = tabMeta();
       ctx.textAlign = 'right';
       ctx.font = 'bold 26px sans-serif';
       ctx.fillStyle = '#e8553f';
-      var unit = activeTab === 'total_prizes' ? ' 球' : ' 颗';
-      ctx.fillText((activeTab === 'best_win' && row.score > 0 ? '+' : '') + row.score + unit, viewW - 32, ry + rowH / 2);
+      var txt = row.score > 0
+        ? ((meta.plus ? '+' : '') + row.score + meta.unit)
+        : '—';
+      ctx.fillText(txt, viewW - 32, ry + rowH / 2);
     }
   }
 
   function fetchFriends() {
     if (!wx.getFriendCloudStorage) {
+      loading = false;
       draw();
       return;
     }
+    loading = true;
+    draw();
     wx.getFriendCloudStorage({
-      keyList: ['best_win', 'total_prizes'],
+      keyList: ['best_win', 'total_prizes', 'daily_best'],
       success: function (res) {
         rawFriends = (res && res.data) || [];
+        loading = false;
         if (visible) draw();
       },
       fail: function () {
         rawFriends = [];
+        loading = false;
         if (visible) draw();
       }
     });
@@ -170,11 +224,12 @@
     if (!msg || !msg.type) return;
     if (msg.type === 'showRank') {
       visible = true;
-      activeTab = msg.tab === 'total_prizes' ? 'total_prizes' : 'best_win';
+      activeTab = TABS[msg.tab] ? msg.tab : 'best_win';
       if (msg.w > 0) viewW = msg.w | 0;
       if (msg.h > 0) viewH = msg.h | 0;
       scrollY = 0;
-      draw();
+      /* 每次打开都重新拉一次:玩家可能在别的设备上刚打完,
+       * 缓存旧数据会让"我刚打的成绩怎么没上榜"变成常见的困惑。 */
       fetchFriends();
     } else if (msg.type === 'scroll') {
       if (!visible) return;

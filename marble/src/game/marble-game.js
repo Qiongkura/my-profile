@@ -38,6 +38,9 @@
     this.totalLaunches = platform.storage.get('mm_total_launches', 0) | 0;
     this.totalWins = platform.storage.get('mm_total_wins', 0) | 0;
     this.bestStreak = platform.storage.get('mm_best_streak', 0) | 0;
+    this.dailyBest = platform.storage.get('mm_daily_best', 0) | 0;
+    this.dailyBestKey = platform.storage.get('mm_daily_best_key', '');
+    this.dailyNewRecord = false;
     this.songIdx = platform.storage.get('mm_song', 0) | 0;
     if (MG.collection) MG.collection.init(platform, this.prizeBallsTotal);
 
@@ -57,6 +60,11 @@
 
     /* 状态 */
     this.state = 'menu';
+    this.mode = 'normal';       /* 'normal' 常规对局 / 'daily' 每日挑战 */
+    this.dailyKey = '';         /* 当前每日挑战绑定的日期,防止跨零点换棋盘 */
+    this.dailyShots = -1;       /* 每日挑战剩余发数;普通对局为 -1 */
+    this.runEarned = 0;         /* 本局累计赢到的弹珠(含连中奖励) */
+    this.bestShot = null;       /* 本局最精彩的一球(轨迹回放用) */
     this.stateT = 0;
     this.time = 0;
     this.bank = 0;
@@ -83,6 +91,7 @@
     this._downT = 0;
     this._pendingSidebarBonus = false;
     this.rankTab = 'best_win';
+    this.rankAuth = 'ok';       /* 'checking' / 'ok' / 'denied' / 'unsupported' */
     this._rankBox = null;
     this._rankDragY = null;
     this.frameButtons = [];
@@ -97,10 +106,25 @@
     this._onPause = function () { self.state = 'pause'; self.stateT = 0; self.charging = false; MG.music.pause(); };
     this._onResume = function () { self.state = 'play'; self.stateT = 0; MG.music.play(); };
     this._onStartGame = function () { self.startGame(); };
+    this._onStartDaily = function () { self.startDaily(); };
+    this._onReplayShot = function () { self.state = 'replay'; self.stateT = 0; self.replayT = 0; self.replayDone = false; MG.audio.play('click'); };
+    this._onReplayDone = function () {
+      if (!self.replayDone) {
+        /* 第一次点「跳过」= 直接播完,让玩家看到终局画面再决定要不要走;
+         * 第二次才回结算。这样既不会锁住玩家,也不会一点就走掉看不到结果。 */
+        self.replayDone = true;
+        self.replayT = 1;
+      } else {
+        self.state = 'result';
+        self.stateT = 0;
+        MG.audio.play('click');
+      }
+    };
     this._onRestart = function () { self.restartRound(); };
     this._onOpenHelp = function () { self.state = 'help'; self.stateT = 0; MG.audio.play('click'); };
     this._onOpenCollection = function () { self.state = 'collection'; self.stateT = 0; MG.audio.play('click'); };
     this._onOpenRank = function () { self.openRank(); };
+    this._onFriendAuth = function () { self.requestFriendAuthAgain(); };
     this._onCloseSubmenu = function () { self.closeSubmenu(); };
     this._onCloseHelp = this._onCloseSubmenu;
     this._onToggleTheme = function () { self.cycleTheme(); };
@@ -114,6 +138,7 @@
     this._onEquipAuto = function () { self.equipCollectible('auto'); };
     this._onRankTabBest = function () { self.setRankTab('best_win'); };
     this._onRankTabPrizes = function () { self.setRankTab('total_prizes'); };
+    this._onRankTabDaily = function () { self.setRankTab('daily_best'); };
 
     this._colItemCbs = {};
     if (MG.collection) {
@@ -218,6 +243,18 @@
         self.applyLit(true);
       }
     });
+
+    /* 启动时补报一次全量成绩。
+     * 只在 endRound 上报会有两个缺口:
+     *   1. 老版本玩家升级后,历史最好成绩永远进不了榜(他没重新打出更好的)
+     *   2. 中途退出的人一次都不上报,好友看到的榜里干脆没有他
+     * 这里把本地存档里的历史值同步一次。syncAllScores 内部会先读云端既有值
+     * 取较大者,所以在另一台机器上不会把好成绩打回去;
+     * 每日成绩只有"是今天的"才补报,否则会把昨天的分挂到今天的榜上。 */
+    if (platform.syncAllScores) {
+      platform.syncAllScores(this.bestWin, this.prizeBallsTotal,
+        this.dailyBestKey === U.todayKey() ? this.dailyBest : 0);
+    }
   }
 
   /* ================= 视口 ================= */
@@ -249,7 +286,14 @@
   /* ================= 关卡构建 ================= */
 
   Game.prototype.buildBoard = function (round) {
-    var seed = round > 0 ? ((round * 2654435761) >>> 0) : 20260101;
+    /* 棋盘种子:
+     *   主菜单(round 0)= 固定种子,空棋盘
+     *   每日挑战 = 由日期字符串散列而来,同一天所有人、所有重置都是同一张棋盘
+     *   常规对局 = 按轮次递推,重开一局就换新棋盘 */
+    var seed;
+    if (round <= 0) seed = 20260101;
+    else if (this.mode === 'daily') seed = dailySeed(this.dailyKey || todayKey());
+    else seed = (round * 2654435761) >>> 0;
     var rng = U.mulberry32(seed);
     this.round = round;
     this.board = MG.board.build(round, this.view.W, this.view.H, rng);
@@ -292,11 +336,20 @@
 
   /* ================= 流程 ================= */
 
-  function todayKey() {
-    var d = new Date();
-    var m = d.getMonth() + 1;
-    var day = d.getDate();
-    return d.getFullYear() + '-' + (m < 10 ? '0' + m : m) + '-' + (day < 10 ? '0' + day : day);
+  /* 日期键统一用 MG.util.todayKey(每日挑战的棋盘种子、每日补给、侧边栏复访
+   * 三处都按它判"是不是新的一天"),这里只留一个别名方便调用。 */
+  var todayKey = U.todayKey;
+
+  /* 日期字符串 → 32 位种子(FNV-1a)。
+   * 不用 round*2654435761 那种乘法散列:日期的相邻天只差 1,乘法散列的
+   * 低位在斜坡上会呈现出"隔天棋盘很像"的相关性,玩家会觉得每天都一样。 */
+  function dailySeed(key) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < key.length; i++) {
+      h ^= key.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h >>> 0;
   }
 
   Game.prototype.grantSidebarBonus = function () {
@@ -311,8 +364,10 @@
   };
 
   Game.prototype.applyStartBonuses = function () {
-    /* 演示模式跳过补给:避免消耗当日首局/复访标记,也避免把奖励算进演示成绩 */
-    if (this.demoMode) return;
+    /* 演示模式跳过补给:避免消耗当日首局/复访标记,也避免把奖励算进演示成绩。
+     * 每日挑战也跳过:棋盘和发数都是固定的,补珠会直接改写当天最好成绩,
+     * 让"今天谁打得更好"变成"谁先领了补给"。 */
+    if (this.demoMode || this.mode === 'daily') return;
     var today = todayKey();
     if (this.platform.storage.get('mm_daily_date', '') !== today) {
       this.platform.storage.set('mm_daily_date', today);
@@ -323,20 +378,41 @@
     this.grantSidebarBonus();
   };
 
-  Game.prototype.startGame = function () {
+  /* 开一局。normal 与 daily 只在"棋盘种子 / 初始珠子 / 结束条件 / 是否落盘"
+   * 上不同,其余流程完全共用,所以收成一个入口,避免两份几乎相同的代码各自漂移。
+   *
+   * round 的用途只有两个:常规对局的棋盘种子,以及每日挑战里恒为 1
+   * (种子走日期分支,与 round 无关)。 */
+  Game.prototype.beginRun = function (mode, round) {
     MG.music.play();
-    this.bank = CFG.startBank;
+    this.mode = mode === 'daily' ? 'daily' : 'normal';
+    if (this.mode === 'daily') {
+      /* 日期在一次挑战内锁死:跨零点继续玩不会中途换棋盘 */
+      this.dailyKey = todayKey();
+      var dCfg = CFG.daily || {};
+      this.bank = dCfg.startBank || 20;
+      this.dailyShots = dCfg.shots || 20;
+      this.dailyBest = this.platform.storage.get('mm_daily_best', 0) | 0;
+      this.dailyBestKey = this.platform.storage.get('mm_daily_best_key', '');
+    } else {
+      this.dailyKey = '';
+      this.bank = CFG.startBank;
+      this.dailyShots = -1;
+    }
     this.selIdx = 0;
     this.launched = 0;
     this.wins = 0;
     this.streak = 0;
     this.maxWin = 0;
+    this.runEarned = 0;
+    this.bestShot = null;
+    this.dailyNewRecord = false;
     this.prizeBalls = 0;
     this.giftCards = 0;
     this.roundEnded = false;
     this.revivedThisRound = false;
     this.roundNewItems = [];
-    this.buildBoard(1);
+    this.buildBoard(round || 1);
     this.applyLit(true);
     this.state = 'play';
     this.stateT = 0;
@@ -344,25 +420,24 @@
     MG.audio.play('click');
   };
 
+  Game.prototype.startGame = function () {
+    this.beginRun('normal', 1);
+  };
+
+  Game.prototype.startDaily = function () {
+    this.beginRun('daily', 1);
+    this.fxLabel(this.view.W / 2, this.board.floorY - 210,
+      '每日挑战 · ' + this.dailyShots + ' 发比手气', { size: 24, color: '#ffd166', life: 2.0 });
+  };
+
   Game.prototype.restartRound = function () {
-    MG.music.play();
-    this.bank = CFG.startBank;
-    this.selIdx = 0;
-    this.launched = 0;
-    this.wins = 0;
-    this.streak = 0;
-    this.maxWin = 0;
-    this.prizeBalls = 0;
-    this.giftCards = 0;
-    this.roundEnded = false;
-    this.revivedThisRound = false;
-    this.roundNewItems = [];
-    this.buildBoard((this.round || 0) + 1);
-    this.applyLit(true);
-    this.state = 'play';
-    this.stateT = 0;
-    this.applyStartBonuses();
-    MG.audio.play('click');
+    if (this.mode === 'daily') {
+      /* 每日挑战重开:同一天的棋盘是同一张(种子按日期),只重置发数与珠子 */
+      this.beginRun('daily', 1);
+      return;
+    }
+    /* 常规对局:换一张新棋盘 */
+    this.beginRun('normal', (this.round || 0) + 1);
   };
 
   Game.prototype.backToMenu = function () {
@@ -372,24 +447,59 @@
     this.platform.postOpenData && this.platform.postOpenData({ type: 'hide' });
     this.state = 'menu';
     this.stateT = 0;
+    /* 回主菜单即退出当前玩法:mode 不重置的话,主菜单的 buildBoard(0) 仍会
+     * 按 daily 分支算种子,而且再点「开始游戏」以外的东西时状态会混淆。 */
+    this.mode = 'normal';
+    this.dailyKey = '';
+    this.dailyShots = -1;
     this.buildBoard(0);
     MG.audio.play('click');
   };
 
   Game.prototype.openRank = function () {
+    var self = this;
     this.state = 'rank';
     this.stateT = 0;
     this._rankDragY = null;
+    this.rankAuth = 'checking';
     if (this.platform.name === 'wechat') {
-      this.platform.postOpenData({ type: 'showRank', tab: this.rankTab, w: 600, h: 520 });
+      /* 先确认 scope.WxFriendInteraction。没授权的话 getFriendCloudStorage
+       * 只会返回空数组,榜单永远显示"暂无好友成绩" —— 玩家会以为没人玩。
+       * 授权结果回来后再通知开放数据域拉数据。 */
+      if (this.platform.ensureFriendAuth) {
+        this.platform.ensureFriendAuth(function (st) {
+          self.rankAuth = st;
+          if (st === 'ok') {
+            self.platform.postOpenData({ type: 'showRank', tab: self.rankTab, w: 600, h: 520 });
+          }
+        });
+      } else {
+        this.rankAuth = 'ok';
+        this.platform.postOpenData({ type: 'showRank', tab: this.rankTab, w: 600, h: 520 });
+      }
     }
     MG.audio.play('click');
   };
 
+  /* 被拒过的用户点「去开启」:跳设置页,回来若已开就立刻刷新榜单 */
+  Game.prototype.requestFriendAuthAgain = function () {
+    var self = this;
+    if (!this.platform.openFriendAuthSetting) return;
+    this.platform.openFriendAuthSetting(function (on) {
+      if (on) {
+        self.rankAuth = 'ok';
+        self.platform.postOpenData({ type: 'showRank', tab: self.rankTab, w: 600, h: 520 });
+      }
+    });
+    MG.audio.play('click');
+  };
+
   Game.prototype.setRankTab = function (tab) {
+    if (tab !== 'best_win' && tab !== 'total_prizes' && tab !== 'daily_best') tab = 'best_win';
     if (this.rankTab === tab) return;
     this.rankTab = tab;
-    if (this.platform.name === 'wechat') {
+    /* 没授权时拉数据是空转,只是多一次无谓请求 */
+    if (this.platform.name === 'wechat' && this.rankAuth !== 'denied') {
       this.platform.postOpenData({ type: 'showRank', tab: tab, w: 600, h: 520 });
     }
     MG.audio.play('click');
@@ -546,19 +656,40 @@
       MG.audio.play('over');
       return;
     }
+    /* 每日挑战也照常给玩具球/礼品卡/图鉴(那是"赢了多少"的副产品),
+     * 只是不参与"最大单次纪录"和好友排行 —— 每日棋盘每天固定,
+     * 上传到生涯排行会和常规对局混在一起比较,失去意义。 */
     this.platform.storage.set('mm_prizes', this.prizeBallsTotal + this.prizeBalls);
     this.platform.storage.set('mm_cards', this.giftCardsTotal + this.giftCards);
-    this.newRecord = this.maxWin > this.bestWin && this.maxWin > 0;
-    if (this.newRecord) {
-      this.bestWin = this.maxWin;
-      this.platform.storage.set('mm_bestwin', this.bestWin);
+    if (this.mode !== 'daily') {
+      this.newRecord = this.maxWin > this.bestWin && this.maxWin > 0;
+      if (this.newRecord) {
+        this.bestWin = this.maxWin;
+        this.platform.storage.set('mm_bestwin', this.bestWin);
+      }
+    }
+    /* 每日挑战:记录当天最好成绩(按总赢取,不看单发) */
+    if (this.mode === 'daily') {
+      if (this.dailyKey !== this.dailyBestKey || this.runEarned > this.dailyBest) {
+        this.dailyBest = this.runEarned;
+        this.dailyBestKey = this.dailyKey;
+        this.dailyNewRecord = true;
+        this.platform.storage.set('mm_daily_best', this.dailyBest);
+        this.platform.storage.set('mm_daily_best_key', this.dailyBestKey);
+      }
     }
     this.lastEarned = this.maxWin;
     this.prizeBallsTotal += this.prizeBalls;
     this.giftCardsTotal += this.giftCards;
     this.state = 'result';
     this.stateT = 0;
-    this.platform.uploadScore && this.platform.uploadScore(this.bestWin, this.prizeBallsTotal);
+    /* 排行榜上报:每日挑战也要传 —— 好友榜有一个「今日」榜单,
+     * 之前 daily 模式整块被跳过,导致那个榜单永远是空的。
+     * uploadScore 内部只上传"变大了"的项,所以这里传全量不会浪费请求。 */
+    if (this.platform.uploadScore) {
+      var dbForUpload = (this.dailyBestKey === U.todayKey()) ? this.dailyBest : 0;
+      this.platform.uploadScore(this.bestWin, this.prizeBallsTotal, dbForUpload);
+    }
     this.platform.captureShareCard && this.platform.captureShareCard();
     MG.audio.play(this.newRecord ? 'record' : 'over');
   };
@@ -727,6 +858,12 @@
       this.fxLabel(this.board.lane.cx - 10, this.board.lane.floorY - 130, '等上一颗落定', { size: 22, color: '#fff8ea', life: 0.8 });
       return;
     }
+    /* 每日挑战:发数用尽即本局结束。这里挡一道,避免玩家在最后一颗落定前
+     * 又按下第二发(球场上没有球时 update 里的结束判定还没轮到)。 */
+    if (this.mode === 'daily' && this.dailyShots >= 0 && this.launched >= this.dailyShots) {
+      this.endRound();
+      return;
+    }
     var tier = this.tier();
     if (this.bank < tier.cost) {
       this.fxLabel(this.board.lane.cx - 10, this.board.lane.floorY - 80, '弹珠不够', { size: 22, color: '#e8352e' });
@@ -783,11 +920,45 @@
     m.style = MG.collection ? MG.collection.getBallAppearance(skin, C.marbleTints) : null;
     m.bet = tier.cost;
     m.mult = tier.mult;
+    /* 常规对局才录轨迹:演示模式的轨迹没有分享价值,而且每发都录会白占内存 */
+    if (!this.demoMode) m.path = [];
     this.world.addBall(m);
     this.launcherCool = CFG.launcher.cooldown;
     this.launcherPulse = 1;
     MG.audio.play('launch');
     MG.fx.burst(this.fx, lane.spawn.x, lane.spawn.y, '#ffd166', 10, 240);
+  };
+
+  /* ================= 精彩一球:轨迹回放 =================
+   *
+   * 只保留本局"单发收益最高"的那一球。理由:
+   *   - 结算页只有一个按钮的位置,存多条也没法一条条看
+   *   - 每球 600 点 × 8 字节 ≈ 5KB,一局十几球全存意义不大
+   * 收益相同则保留后出现的(更近、更符合玩家刚记住的那一球)。 */
+  Game.prototype._rememberShot = function (holeIdx, gain, marble) {
+    if (!marble || !marble.path || marble.pathN < 8) return;
+    if (this.bestShot && gain < this.bestShot.gain) return;
+    /* 复制一份:mal.path 会被后续球复用/丢弃,不能直接持有引用。
+     * 末尾补上落洞瞬间的位置 —— 采样是 1/30s 定时,最后一帧可能差最多 33ms,
+     * 不补的话回放里球会停在洞口上方一段距离。 */
+    var n = marble.pathN;
+    var copy = new Array((n + 1) * 2);
+    for (var i = 0; i < n * 2; i++) copy[i] = marble.path[i];
+    copy[n * 2] = marble.x;
+    copy[n * 2 + 1] = marble.y;
+    this.bestShot = {
+      hole: holeIdx,
+      gain: gain,
+      mult: marble.mult || 2,
+      path: copy,
+      n: n + 1,
+      /* 棋盘快照的关键几何:回放时棋盘可能已经换过(重开一局),
+       * 轨迹坐标是旧棋盘的,所以要连同洞位一起存下来画 */
+      holeCx: this.board.holes[holeIdx] ? this.board.holes[holeIdx].cx : 0,
+      floorY: this.board.floorY,
+      pw: this.board.pw,
+      holeN: this.board.holeN
+    };
   };
 
   /* ================= 演示模式:把落点"反解"成发射参数 =================
@@ -1005,6 +1176,16 @@
       this.bank += gained;
       this.wins++;
       this.streak++;
+      /* 连中奖励:连中达到阈值后,每次中奖额外给固定颗数。
+       * 固定颗数是刻意的 —— 按比例放大会在 ×5 档做出正期望,能无限刷珠子
+       * (详见 config.js 里 tiers 下方 streak 的注释与 tools/sim-streak7.js)。 */
+      var sCfg = CFG.streak || {};
+      var sMin = sCfg.minStreak || 3;
+      var sBonus = 0;
+      if (this.streak >= sMin && !this.demoMode) {
+        sBonus = sCfg.bonusBalls || 0;
+        this.bank += sBonus;
+      }
       /* 演示模式不刷新生涯连胜,否则关闭演示后正常中一球就会把假连胜落盘 */
       if (!this.demoMode) {
         if (this.streak > this.bestStreak) this.bestStreak = this.streak;
@@ -1023,15 +1204,32 @@
       var colDraw = (!this.demoMode && MG.collection) ? MG.collection.drawPrize() : null;
       if (colDraw && colDraw.isNew) {
         if (this.roundNewItems.indexOf(colDraw.item.name) < 0) this.roundNewItems.push(colDraw.item.name);
-        this.fxLabel(this.view.W / 2, b.floorY - 235, '★ 解锁新图鉴: ' + colDraw.item.name, { size: 26, color: '#ffd166', life: 1.8 });
-        MG.audio.play('star');
+        this.fxLabel(this.view.W / 2, b.floorY - 235, '★ 解锁新图鉴: ' + colDraw.item.name, { size: 26, color: '#ffd166', life: 1.8 });        MG.audio.play('star');
       }
       if (this.streak >= 2) {
-        this.fxLabel(this.view.W / 2, b.floorY - 285, '🔥 ' + this.streak + ' 连中!', { size: 32, color: '#ffcf5e', life: 1.4 });
+        this.fxLabel(this.view.W / 2, b.floorY - 348, '🔥 ' + this.streak + ' 连中!', { size: 32, color: '#ffcf5e', life: 1.4 });
       }
 
-      MG.fx.text(this.fx, this.view.W / 2, b.floorY - 170, '中 奖  ×' + (m.mult || 2), { size: 56, color: '#e8352e', life: 1.6 });
-      this.fxLabel(hole.cx, b.floorY - 96, '+' + gained + ' 颗  玩具球+1' + (gotCard ? '  礼品卡+1' : ''), { size: 26, color: '#fff8ea', life: 1.5 });
+      /* 飘字行序(自上而下),纵向占位互不相交。
+       * fx 文本每帧上浮 -70px/s,所以下面几行在 1.6s 生命周期里
+       * 会一路升到「连中提示」那一带 —— 因此只有最后一行必须离洞带够远,
+       * 前几行反而要往上排,才能让整个过程都不压洞口亮灯。
+       *   (相对 floorY)                字号  占位
+       *   连中提示   -348               32   -364..-332
+       *   连中奖励   -268               22   -279..-257
+       *   中奖 ×N    -196               56   -224..-168
+       *   主收益     -118               26   -131..-105
+       * 洞带上沿是 floorY-46,主收益升到生命周期末也只到 -230 附近,不压洞。 */
+      if (sBonus > 0) {
+        this.fxLabel(hole.cx, b.floorY - 268, '连中 +' + sBonus + ' 颗!', { size: 22, color: '#ffcf5e', life: 1.6 });
+      }
+      MG.fx.text(this.fx, this.view.W / 2, b.floorY - 196, '中 奖  ×' + (m.mult || 2), { size: 56, color: '#e8352e', life: 1.6 });
+      this.fxLabel(hole.cx, b.floorY - 118, '+' + gained + ' 颗  玩具球+1' + (gotCard ? '  礼品卡+1' : ''), { size: 26, color: '#fff8ea', life: 1.5 });
+      /* 本局累计收益:每日挑战按这个数比名次 */
+      if (!this.demoMode) this.runEarned += gained + sBonus;
+      /* 精彩一球:记下发球到落洞的完整轨迹,结算页可以回看。
+       * 只留"本局单发收益最高"的那一球,避免每局都存十几条轨迹。 */
+      this._rememberShot(idx, gained + sBonus, m);
       MG.fx.burst(this.fx, hole.cx, b.floorY - 30, '#ff4a3a', 44, 440);
       MG.fx.ring(this.fx, hole.cx, b.floorY - 30, '#ff4a3a', 120, 0.5, 6);
       MG.audio.play('jackpot');
@@ -1056,6 +1254,17 @@
     this.stateT += dt;
     this.tierPopT = Math.max(0, this.tierPopT - dt);
     MG.fx.update(this.fx, dt);
+
+    /* 回放:只推进播放进度,不跑物理。播放到 1 之后停在终帧,
+     * 把「跳过」变成「返回结算」,由玩家决定什么时候走。 */
+    if (this.state === 'replay') {
+      if (!this.replayDone) {
+        /* 一球大约 2~4 秒实际飞行;回放按 1.6 倍速播,既不拖沓又能看清路线 */
+        this.replayT = Math.min(1, (this.replayT || 0) + dt * 1.6);
+        if (this.replayT >= 1) this.replayDone = true;
+      }
+      return;
+    }
 
     if (this.state !== 'play') return;
 
@@ -1130,6 +1339,21 @@
         }
       }
 
+      /* 轨迹录制(只有开启 path 的球才录)。
+       * 采样间隔 1/30s:回放是"看个大概",不需要逐帧精度,
+       * 600 点上限 ≈ 20 秒,足够覆盖最长的一球,也把内存钉在十几 KB。 */
+      if (m.path) {
+        m.pathAcc = (m.pathAcc || 0) + dt;
+        if (m.pathAcc >= 0.033) {
+          m.pathAcc = 0;
+          if (m.pathN < 600) {
+            m.path[m.pathN * 2] = m.x;
+            m.path[m.pathN * 2 + 1] = m.y;
+            m.pathN++;
+          }
+        }
+      }
+
       /* 演示模式不做任何飞行中干预:弹珠全程走真实物理,
        * 必中靠的是"发球时就把落点算准,再把亮灯洞设成那颗洞"(见 launch)。
        * 曾经在这里做过末段横移引导,观感像磁铁吸附,已废弃。 */
@@ -1173,10 +1397,17 @@
     }
     for (i = 0; i < b.holes.length; i++) b.holes[i].flash = Math.max(0, b.holes[i].flash - dt * 2);
 
-    if (!this.roundEnded && this.bank < 1 && alive === 0) {
-      if (this.endTimer < 0) this.endTimer = 1.0;
-      this.endTimer -= dt;
-      if (this.endTimer <= 0) { this.endTimer = -1; this.endRound(); }
+    if (!this.roundEnded && alive === 0) {
+      var outOfBalls = this.bank < 1;
+      /* 每日挑战:发数用尽也算结束 —— 此时可能还有珠子,但那已经不影响了 */
+      var outOfShots = this.mode === 'daily' && this.dailyShots >= 0 && this.launched >= this.dailyShots;
+      if (outOfBalls || outOfShots) {
+        if (this.endTimer < 0) {
+          this.endTimer = outOfShots && !outOfBalls ? 0.7 : 1.0;
+        }
+        this.endTimer -= dt;
+        if (this.endTimer <= 0) { this.endTimer = -1; this.endRound(); }
+      }
     }
   };
 
@@ -1207,7 +1438,7 @@
 
     var st = this.state;
     var isSub = (st === 'help' || st === 'collection' || st === 'rank');
-    var allowTopHud = !isSub;
+    var allowTopHud = !isSub && st !== 'replay';
 
     /* 顶部图标簇(全屏遮罩时不注册底层按钮,防穿透) */
     MG.ui.iconButton(this, 56, this.iconRowY, 24, 'sound', allowTopHud ? this._onToggleMute : null);
@@ -1234,6 +1465,7 @@
       this.renderPlay();
       if (st === 'pause') MG.ui.renderPause(this);
       else if (st === 'result') MG.ui.renderResult(this);
+      else if (st === 'replay') MG.ui.renderReplay(this);
     }
 
     /* 菜单/二级页提示飘字统一在最上层绘制 */
