@@ -253,6 +253,10 @@
     var rng = U.mulberry32(seed);
     this.round = round;
     this.board = MG.board.build(round, this.view.W, this.view.H, rng);
+    /* 棋盘一换,旧的演示参数表就作废(洞的位置/几何全变了)。
+     * 这里直接清掉,而不是靠 round 比对 —— onResize 会在 round 不变的情况下
+     * 重建棋盘,只比 round 会让表陈旧,演示模式就会打偏。 */
+    this._demoTable = null;
 
     this.world = new MG.physics.World({
       gravity: CFG.gravity, maxSpeed: CFG.maxSpeed, airDrag: CFG.airDrag
@@ -278,6 +282,12 @@
     this.launcherCool = 0;
     this.charging = false;
     this.buildBg();
+
+    /* 演示模式:棋盘建好后立刻把参数表算出来。
+     * 建表约 40~90ms,放在这里(开局/重开/resize 的转场时刻)而不是等第一发
+     * 松手时才做 —— 后者会让"每局第一发"卡一下,和刚修掉的换档卡顿同源。
+     * round === 0 是主菜单的空棋盘,建了也用不上,跳过。 */
+    if (this.demoMode && round > 0) this._buildDemoTable();
   };
 
   /* ================= 流程 ================= */
@@ -435,10 +445,12 @@
     this._demoAcc = 0;
     MG.audio.play('click');
     if (this.demoMode) {
-      /* 建表是一次性开销(实测约 150ms)。放在这里而不是发球时,
-       * 是为了把卡顿落在"玩家刚点完菜单按钮"这个本来就有转场的时刻,
-       * 而不是落在发球帧上 —— 后者会让人以为游戏卡了。 */
-      this._buildDemoTable();
+      /* 只有已经在局内(round > 0)才立刻建表。
+       * 主菜单是 round === 0 的空棋盘,在这里建表纯属浪费 —— 之后 startGame
+       * 会 buildBoard(1),那张表立刻作废,还得再建一次。
+       * 真实路径是:主菜单开关 → 开始游戏 → buildBoard(1) 末尾预建,
+       * 建表开销落在转场里,第一发不卡。 */
+      if (this.round > 0) this._buildDemoTable();
       this.fxLabel(this.view.W / 2, 200, '演示模式已开启(成绩不计入存档与排行)', {
         size: 22, color: '#8affb0', life: 2.0
       });
@@ -884,19 +896,18 @@
     }
 
     this._demoTable = table;
-    this._demoTableRound = this.round;
-    this._demoTableLitN = this.tier().lit;
   };
 
   /* 当前亮灯布局下,挑一个洞 + 给出能落进它的发射参数。
-   * 优先挑"表里有解"的亮灯洞;都没有解时返回 null(宁可这一球不强求)。 */
+   * 表里存的是「洞下标 → 能落进它的发射参数」,与"亮几个洞"完全无关,
+   * 所以换档不需要重建表 —— 早期版本按 tier().lit 做失效,
+   * 导致换档后第一次发射要现场重建(实测卡 90ms),已移除该条件。
+   *
+   * 表的失效统一由 buildBoard() 负责清空(换局 / resize 都会走那里),
+   * 所以这里只做一次空值兜底:正常路径下表一定已经在转场期建好了。 */
   Game.prototype._demoShot = function () {
     var b = this.board;
-    if (!this._demoTable
-      || this._demoTableRound !== this.round
-      || this._demoTableLitN !== this.tier().lit) {
-      this._buildDemoTable();
-    }
+    if (!this._demoTable) this._buildDemoTable();
     var t = this._demoTable;
     if (!t) return null;
 
