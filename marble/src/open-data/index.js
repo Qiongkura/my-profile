@@ -17,6 +17,8 @@
   var visible = false;
   var loading = true;          /* 首次拉取未完成:此时不要显示"暂无好友" */
   var failed = false;          /* 拉取报错:要和"确实没数据"区分开 */
+  var failText = '';           /* 微信返回的 errMsg/错误码,直接显示出来便于排查 */
+  var selfScore = null;        /* 主域传来的自己的成绩,好友数据拿不到时兜底显示 */
 
   /* 三个榜单的元信息:单位、是否加正号、空态文案 */
   var TABS = {
@@ -112,6 +114,33 @@
       });
       if (u.avatarUrl) loadAvatar(u.avatarUrl);
     }
+    /* 好友数据拉不到,但主域给了自己的成绩:至少画出"我"这一行。
+     * 比一片空白好得多,而且能顺带证明"上报链路本身是通的"——
+     * 如果这里显示的是自己刚打出的分,那问题一定在拉取(授权),
+     * 不在上报。 */
+    if (selfScore) {
+      var mySc = selfScore[activeTab];
+      if (mySc == null) mySc = 0;
+      if (typeof mySc === 'string') mySc = parseDaily(mySc);
+      /* 只在分数 > 0 时才加"我"这一行:0 分加进来只是一条「—」,
+       * 还不如老实显示"加载失败" */
+      if (mySc > 0) {
+        var hasSelf = false;
+        for (i = 0; i < list.length; i++) {
+          if (list[i].self) { hasSelf = true; break; }
+        }
+        if (!hasSelf) {
+          list.push({
+            nick: '我',
+            avatar: '',
+            score: mySc | 0,
+            self: true,
+            openid: ''
+          });
+        }
+      }
+    }
+
     /* 分数相同按昵称排,保证名次稳定(否则每次拉取顺序都变,用户会觉得在跳) */
     list.sort(function (a, b) {
       if (b.score !== a.score) return b.score - a.score;
@@ -119,13 +148,16 @@
     });
 
     /* 全是 0 分等于这个榜还没有任何成绩(今日榜尤其常见:好友今天都没打)。
-     * 这时画一整列「—」会让人以为加载失败了,直接给空态文案。 */
+     * 这时画一整列「—」会让人以为加载失败了,直接给空态文案。
+     * 但如果拉取本身失败了,就不能走空态 —— 要说"加载失败",
+     * 否则玩家会以为真没人玩。失败且手里一行都没有时才走失败态;
+     * 失败但有自己的成绩,就照常画列表,底部另压一条错误提示。 */
     var anyScore = false;
     for (i = 0; i < list.length; i++) {
       if (list[i].score > 0) { anyScore = true; break; }
     }
 
-    if (!list.length || !anyScore) {
+    if (!list.length || (!anyScore && !failed)) {
       /* 这里不用 textAlign='center' 居中画提示。
        * 真机上出现过 textAlign 没生效、文字从中间往右溢出并被裁掉的情况
        * (基础库对共享画布上下文的状态重置不一致)。改成自己算宽度、
@@ -137,11 +169,13 @@
       if (loading) {
         msg = '正在读取好友战绩…';
       } else if (failed) {
-        /* 报错和"没人玩"是两回事,必须分开说,否则玩家长按着排查半天 */
+        /* 报错和"没人玩"是两回事,必须分开说,否则玩家长按着排查半天。
+         * 副标题直接放微信返回的 errMsg/错误码 —— 之前只写"请稍后重试",
+         * 等于什么信息都没给,线上排查全靠猜。 */
         msg = '好友战绩加载失败';
         msgColor = '#c0503f';
         msgSize = 24;
-        subMsg = '请稍后重试';
+        subMsg = failText || '请稍后重试';
       } else {
         msg = tabMeta().empty;
       }
@@ -242,17 +276,43 @@
         : '—';
       ctx.fillText(txt, viewW - 32, ry + rowH / 2);
     }
+
+    /* 好友数据没拉到、但至少画出了自己那一行:在底部压一条提示条。
+     * 不写清楚的话,玩家会以为"好友榜只有我一个人"——
+     * 那比空白更容易误解。带上 errMsg 便于排查授权问题。 */
+    if (failed) {
+      var bh = 40;
+      var by = viewH - bh;
+      ctx.fillStyle = 'rgba(192,80,63,0.92)';
+      ctx.fillRect(0, by, viewW, bh);
+      var note = '好友数据加载失败: ' + (failText || '未知错误');
+      ctx.font = '17px sans-serif';
+      ctx.fillStyle = '#fff';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      var nw = 0;
+      try { nw = (ctx.measureText(note) || {}).width || 0; } catch (e) { nw = 0; }
+      if (!nw) nw = note.length * 17 * 0.6;
+      if (nw > viewW - 24) {
+        var ns = (viewW - 24) / nw;
+        ctx.font = Math.max(10, Math.floor(17 * ns)) + 'px sans-serif';
+        try { nw = (ctx.measureText(note) || {}).width || nw * ns; } catch (e) { nw = nw * ns; }
+      }
+      ctx.fillText(note, Math.max(12, (viewW - nw) / 2), by + bh / 2);
+    }
   }
 
   function fetchFriends() {
     if (!wx.getFriendCloudStorage) {
       loading = false;
       failed = true;
+      failText = '当前环境不支持 getFriendCloudStorage';
       draw();
       return;
     }
     loading = true;
     failed = false;
+    failText = '';
     draw();
     wx.getFriendCloudStorage({
       keyList: ['best_win', 'total_prizes', 'daily_best'],
@@ -260,14 +320,18 @@
         rawFriends = (res && res.data) || [];
         loading = false;
         failed = false;
+        failText = '';
         if (visible) draw();
       },
-      fail: function () {
+      fail: function (err) {
         rawFriends = [];
         loading = false;
         /* 这里不吞掉错误:调不通(含未授权)要让玩家看到"加载失败",
-         * 而不是一句"暂无好友成绩"让他以为真没人玩。 */
+         * 而不是一句"暂无好友成绩"让他以为真没人玩。
+         * errMsg 要原样显示 —— "getFriendCloudStorage:fail auth deny"
+         * 和 "fail -1" 指向完全不同的原因,看不到就没法修。 */
         failed = true;
+        failText = (err && err.errMsg) ? String(err.errMsg) : '未知错误';
         if (visible) draw();
       }
     });
@@ -280,6 +344,8 @@
       activeTab = TABS[msg.tab] ? msg.tab : 'best_win';
       if (msg.w > 0) viewW = msg.w | 0;
       if (msg.h > 0) viewH = msg.h | 0;
+      /* 主域传来的自己的成绩,失败态兜底用 */
+      selfScore = msg.self || null;
       scrollY = 0;
       /* 每次打开都重新拉一次:玩家可能在别的设备上刚打完,
        * 缓存旧数据会让"我刚打的成绩怎么没上榜"变成常见的困惑。 */

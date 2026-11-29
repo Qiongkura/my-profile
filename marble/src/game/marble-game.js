@@ -474,7 +474,20 @@
         this._authTried = true;
         this.platform.ensureFriendAuth();
       }
-      this.platform.postOpenData({ type: 'showRank', tab: this.rankTab, w: 600, h: 520 });
+      /* 把自己的成绩一并送过去。
+       * 开放数据域在 getFriendCloudStorage 失败时手里什么都没有,只能画一句
+       * "加载失败" —— 玩家看到的是一片空白,以为游戏坏了。
+       * 带上自己的成绩后,至少能画出"我"这一行,榜单不至于全空,
+       * 也顺便证明了上报链路本身是通的。 */
+      var dbToday = (this.dailyBestKey === U.todayKey()) ? this.dailyBest : 0;
+      this.platform.postOpenData({
+        type: 'showRank', tab: this.rankTab, w: 600, h: 520,
+        self: {
+          best_win: this.bestWin | 0,
+          total_prizes: this.prizeBallsTotal | 0,
+          daily_best: dbToday | 0
+        }
+      });
     }
     MG.audio.play('click');
   };
