@@ -1012,7 +1012,7 @@
     ctx.fillStyle = arcade ? 'rgba(50,30,5,0.6)' : 'rgba(25,22,18,0.45)';
     ctx.fillRect(0, 0, W, H);
 
-    var cw = 520, ch = 508;
+    var cw = 520, ch = 540;
     var cx = W / 2 - cw / 2, cy = H / 2 - ch / 2;
     if (arcade) {
       rr(ctx, cx, cy, cw, ch, 26);
@@ -1035,12 +1035,15 @@
     button(game, bx, cy + 96, bw, bh, '继续游戏', game._onResume, { primary: true, size: 30 });
     button(game, bx, cy + 172, bw, bh, '重新开始', game._onRestart, { size: 28 });
     button(game, bx, cy + 242, bw, 48, '机台风格 · ' + game.themeLabel(), game._onToggleTheme, { size: 24, bold: false });
+    /* 退出对局。暂停页是最需要这个出口的地方 —— 玩家想不打了却只能
+     * 继续或重开,只能杀进程。 */
+    button(game, bx, cy + 298, bw, 48, '返回主界面', game._onBackHome, { size: 24, bold: false });
 
     /* 双声道音量滑条:音效 / 音乐 各自独立 */
     var tx = cx + 60, tw = cw - 120;
     game.sliders = [
-      { key: 'sfx', x: tx, w: tw, knobY: cy + 330 },
-      { key: 'music', x: tx, w: tw, knobY: cy + 398 }
+      { key: 'sfx', x: tx, w: tw, knobY: cy + 390 },
+      { key: 'music', x: tx, w: tw, knobY: cy + 458 }
     ];
     var rows = [
       { sl: game.sliders[0], label: '音效', v: game.volSfx },
@@ -1111,7 +1114,8 @@
     if (hasShot && game.bestShot.gain >= 8) btnH += 52 + 12;
     if (!isDaily && !game.revivedThisRound) btnH += 68 + 14;
     if (game.platform.isMinigame && !isDaily) btnH += 56 + 14;
-    btnH += 68;                                   /* 最后一个主按钮 */
+    btnH += 68;                                   /* 再来一局 */
+    btnH += 12 + 54;                              /* 返回主界面 */
     var ch = blockH + btnH + 40;                  /* 40 = 顶部/底部留白 */
     var cx = W / 2 - cw / 2, cy = H / 2 - ch / 2;
     card(ctx, cx, cy, cw, ch, 30);
@@ -1211,6 +1215,13 @@
     button(game, bx, by, bw, bh,
       isDaily ? '再挑战一次' : '再来一局(补20颗)',
       game._onRestart, { primary: isDaily || !!game.revivedThisRound, size: 29 });
+    by += bh + 12;
+
+    /* 返回主界面。
+     * 顶部那个小房子图标太不起眼,玩家在结算页找不到出口,只能一直"再来一局" ——
+     * 所以这里给一个明确的次要按钮。比主按钮窄一圈,避免和「再来一局」抢注意力。 */
+    var hw2 = 300, hh2 = 54, hx2 = W / 2 - hw2 / 2;
+    button(game, hx2, by, hw2, hh2, '返回主界面', game._onBackHome, { size: 25, bold: false });
   }
 
   /* ================= 精彩一球回放 =================
