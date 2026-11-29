@@ -127,27 +127,27 @@
 
   function draw() {
     if (!ctx) return;
-    /* 先把"画布真实尺寸"取出来,再决定要不要 resize。
+    /* 画布尺寸由 viewW/viewH 决定,不能反过来读画布。
      *
-     * 注意变量提升:下面不能再写 `var viewW = ...` —— var 会被提升到函数
-     * 顶部,把外层的 viewW 遮蔽成 undefined,于是上面的
-     * `sharedCanvas.width !== viewW` 恒为真,又把画布宽设成 undefined,
-     * 之后所有坐标全变 NaN。这个坑踩过一次,这里用局部名 LW/LH 避开。 */
-    var LW = (sharedCanvas.width > 0 ? sharedCanvas.width : viewW) | 0;
-    var LH = (sharedCanvas.height > 0 ? sharedCanvas.height : viewH) | 0;
-    if (LW <= 0) LW = viewW || 600;
-    if (LH <= 0) LH = viewH || 520;
+     * 这里踩过一个坑:上一版写成 `LH = sharedCanvas.height`,想"以画布为准"
+     * 防止尺寸不同步。但共享画布的初始高度往往不是我们想要的值(实测
+     * 会残留一个更高的尺寸),于是一屏塞进 9 行、每行 84px,总高约 846;
+     * 主域再用 drawImage 把这个 846 高的画布压进 520 高的画框 ——
+     * 纵向压缩 1.63 倍,玩家看到的就是"字被压扁"。
+     *
+     * 正确方向:viewW/viewH 来自主域(showRank / resize 消息),画布跟着它走;
+     * 只有从没收到过消息(初始 0)时才退回画布自身尺寸。 */
+    var LW = viewW > 0 ? viewW : (sharedCanvas.width | 0);
+    var LH = viewH > 0 ? viewH : (sharedCanvas.height | 0);
+    if (LW <= 0) LW = 600;
+    if (LH <= 0) LH = 520;
+    viewW = LW;
+    viewH = LH;
 
     if (sharedCanvas.width !== LW || sharedCanvas.height !== LH) {
       sharedCanvas.width = LW;
       sharedCanvas.height = LH;
     }
-    /* 布局一律以画布真实尺寸为准,不信主域消息里传的 w/h。
-     * 两个域是独立 JS 环境,消息可能没送达、也可能在首次 draw 之后才到;
-     * 一旦画布尺寸和这两个变量不一致,按旧值居中的文字就会落在画布外 ——
-     * 玩家截图里"文字从中间往右被裁"正是这个。 */
-    viewW = LW;
-    viewH = LH;
     ctx.clearRect(0, 0, viewW, viewH);
 
     var list = [];
@@ -399,6 +399,18 @@
       /* 每次打开都重新拉一次:玩家可能在别的设备上刚打完,
        * 缓存旧数据会让"我刚打的成绩怎么没上榜"变成常见的困惑。 */
       fetchFriends();
+    } else if (msg.type === 'resize') {
+      /* 主域按屏幕算出的贴图区域尺寸变了。
+       * 必须跟着改画布尺寸,否则 drawImage 会把内容拉伸变形 ——
+       * 宽高比不一致时表现为"字被压扁"。
+       * 这里顺手把滚动位置夹回合法范围,避免缩高后停在越界位置。 */
+      if (msg.w > 0) viewW = msg.w | 0;
+      if (msg.h > 0) viewH = msg.h | 0;
+      if (sharedCanvas.width !== viewW || sharedCanvas.height !== viewH) {
+        sharedCanvas.width = viewW;
+        sharedCanvas.height = viewH;
+      }
+      if (visible) draw();
     } else if (msg.type === 'scroll') {
       if (!visible) return;
       scrollY += (msg.dy || 0);

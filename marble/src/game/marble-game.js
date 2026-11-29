@@ -93,6 +93,11 @@
     this.rankTab = 'best_win';
     this._rankBox = null;
     this._rankDragY = null;
+    /* 排行榜贴图区域的实际尺寸(由 renderRank 写入,openRank/resize 使用)。
+     * 不能写死 600×520 —— boxH 随屏幕高度变化,宽高比不一致会导致
+     * 共享画布被 drawImage 拉伸,文字看起来"被压扁"。 */
+    this._rankW = 0;
+    this._rankH = 0;
     this.frameButtons = [];
     this.fx = MG.fx.create();
     this.bg = null;
@@ -494,8 +499,13 @@
        * 带上自己的成绩后,至少能画出"我"这一行,榜单不至于全空,
        * 也顺便证明了上报链路本身是通的。 */
       var dbToday = (this.dailyBestKey === U.todayKey()) ? this.dailyBest : 0;
+      /* 尺寸用 renderRank 上一次算出来的真实贴图区域,而不是写死的 600×520。
+       * 写死会让共享画布的宽高比和画框不一致,drawImage 拉伸后文字被压扁。
+       * 首次打开时 _rankW 还没值,先用 600×520 占位 —— 紧接着 renderRank
+       * 会算出来并通过 resize 消息纠正,玩家看不到中间态。 */
       this.platform.postOpenData({
-        type: 'showRank', tab: this.rankTab, w: 600, h: 520,
+        type: 'showRank', tab: this.rankTab,
+        w: this._rankW || 600, h: this._rankH || 520,
         self: {
           best_win: this.bestWin | 0,
           total_prizes: this.prizeBallsTotal | 0,

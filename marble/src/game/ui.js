@@ -938,6 +938,19 @@
       ctx.stroke();
 
       game._rankBox = { x: bx, y: by, w: boxW, h: boxH };
+      /* 把贴图区域的真实尺寸同步给开放数据域。
+       *
+       * 这里曾经写死 w:600,h:520,而 boxH = ch - 300 随屏幕高度变化 ——
+       * 两者宽高比不一致时,下面 drawImage 会把共享画布拉伸到 boxW×boxH,
+       * 内容就被横向拉宽、纵向压扁(玩家截图里"他会压扁啊"就是这个)。
+       * 尺寸变了才重发,避免每帧 postMessage。 */
+      if (game._rankW !== boxW || game._rankH !== boxH) {
+        game._rankW = boxW;
+        game._rankH = boxH;
+        game.platform.postOpenData({
+          type: 'resize', w: Math.round(boxW), h: Math.round(boxH)
+        });
+      }
       /* 加载中 / 失败 / 空态都由开放数据域自己画在共享画布上 ——
        * 它才知道 getFriendCloudStorage 到底成没成功。主域只负责把画布贴上来。 */
       var sc = game.platform.getSharedCanvas();
