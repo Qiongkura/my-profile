@@ -938,31 +938,19 @@
       ctx.stroke();
 
       game._rankBox = { x: bx, y: by, w: boxW, h: boxH };
-      if (game.rankAuth === 'denied') {
-        /* 没授权时不要再画"暂无好友成绩" —— 那句话会让人以为真没人玩。
-         * 明确告诉他是授权的问题,并给一个能点的救急入口。 */
-        font(ctx, 24, false);
-        ctx.fillStyle = INK;
-        ctx.fillText('还没开启好友授权', W / 2, by + boxH / 2 - 52);
-        font(ctx, 20, false);
-        ctx.fillStyle = SUB;
-        ctx.fillText('开启后就能看到微信好友的成绩', W / 2, by + boxH / 2 - 14);
-        ctx.fillText('授权只用于读取排名,不会获取其他信息', W / 2, by + boxH / 2 + 14);
-        button(game, W / 2 - 120, by + boxH / 2 + 48, 240, 56, '去开启', game._onFriendAuth, { primary: true, size: 26 });
+      /* 加载中 / 失败 / 空态都由开放数据域自己画在共享画布上 ——
+       * 它才知道 getFriendCloudStorage 到底成没成功。主域只负责把画布贴上来。 */
+      var sc = game.platform.getSharedCanvas();
+      if (sc && sc.width > 0 && sc.height > 0) {
+        ctx.save();
+        rr(ctx, bx, by, boxW, boxH, 18);
+        ctx.clip();
+        ctx.drawImage(sc, bx, by, boxW, boxH);
+        ctx.restore();
       } else {
-        var sc = game.platform.getSharedCanvas();
-        if (sc && sc.width > 0 && sc.height > 0) {
-          ctx.save();
-          rr(ctx, bx, by, boxW, boxH, 18);
-          ctx.clip();
-          ctx.drawImage(sc, bx, by, boxW, boxH);
-          ctx.restore();
-        } else {
-          font(ctx, 22, false);
-          ctx.fillStyle = SUB;
-          ctx.fillText(game.rankAuth === 'ok' ? '正在读取好友战绩...' : '正在请求授权...',
-            W / 2, by + boxH / 2);
-        }
+        font(ctx, 22, false);
+        ctx.fillStyle = SUB;
+        ctx.fillText('正在读取好友战绩...', W / 2, by + boxH / 2);
       }
 
       font(ctx, 21, false);

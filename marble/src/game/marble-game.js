@@ -91,7 +91,6 @@
     this._downT = 0;
     this._pendingSidebarBonus = false;
     this.rankTab = 'best_win';
-    this.rankAuth = 'ok';       /* 'checking' / 'ok' / 'denied' / 'unsupported' */
     this._rankBox = null;
     this._rankDragY = null;
     this.frameButtons = [];
@@ -124,7 +123,6 @@
     this._onOpenHelp = function () { self.state = 'help'; self.stateT = 0; MG.audio.play('click'); };
     this._onOpenCollection = function () { self.state = 'collection'; self.stateT = 0; MG.audio.play('click'); };
     this._onOpenRank = function () { self.openRank(); };
-    this._onFriendAuth = function () { self.requestFriendAuthAgain(); };
     this._onCloseSubmenu = function () { self.closeSubmenu(); };
     this._onCloseHelp = this._onCloseSubmenu;
     this._onToggleTheme = function () { self.cycleTheme(); };
@@ -457,40 +455,26 @@
   };
 
   Game.prototype.openRank = function () {
-    var self = this;
     this.state = 'rank';
     this.stateT = 0;
     this._rankDragY = null;
-    this.rankAuth = 'checking';
     if (this.platform.name === 'wechat') {
-      /* 先确认 scope.WxFriendInteraction。没授权的话 getFriendCloudStorage
-       * 只会返回空数组,榜单永远显示"暂无好友成绩" —— 玩家会以为没人玩。
-       * 授权结果回来后再通知开放数据域拉数据。 */
-      if (this.platform.ensureFriendAuth) {
-        this.platform.ensureFriendAuth(function (st) {
-          self.rankAuth = st;
-          if (st === 'ok') {
-            self.platform.postOpenData({ type: 'showRank', tab: self.rankTab, w: 600, h: 520 });
-          }
-        });
-      } else {
-        this.rankAuth = 'ok';
-        this.platform.postOpenData({ type: 'showRank', tab: this.rankTab, w: 600, h: 520 });
+      /* 不要在这里拦授权。
+       * 实测(真机截图):wx.authorize 申请 scope.WxFriendInteraction 时
+       * 既没有弹窗也没有留下任何权限记录,getSetting 里也没有这一项 ——
+       * 它在这个环境根本不生效。之前按"未授权就不拉"处理,
+       * 结果把本来能用的榜单整个挡掉了。
+       *
+       * 正确做法是直接拉:能拿到就拿到,拿不到由开放数据域
+       * 画出"加载失败",而不是主域凭空猜"没授权"。
+       * 顺带非阻塞试一次授权:在真的支持这个 scope 的基础库上它会弹窗,
+       * 失败也不影响下面的拉取。 */
+      if (this.platform.ensureFriendAuth && !this._authTried) {
+        this._authTried = true;
+        this.platform.ensureFriendAuth();
       }
+      this.platform.postOpenData({ type: 'showRank', tab: this.rankTab, w: 600, h: 520 });
     }
-    MG.audio.play('click');
-  };
-
-  /* 被拒过的用户点「去开启」:跳设置页,回来若已开就立刻刷新榜单 */
-  Game.prototype.requestFriendAuthAgain = function () {
-    var self = this;
-    if (!this.platform.openFriendAuthSetting) return;
-    this.platform.openFriendAuthSetting(function (on) {
-      if (on) {
-        self.rankAuth = 'ok';
-        self.platform.postOpenData({ type: 'showRank', tab: self.rankTab, w: 600, h: 520 });
-      }
-    });
     MG.audio.play('click');
   };
 
@@ -498,8 +482,7 @@
     if (tab !== 'best_win' && tab !== 'total_prizes' && tab !== 'daily_best') tab = 'best_win';
     if (this.rankTab === tab) return;
     this.rankTab = tab;
-    /* 没授权时拉数据是空转,只是多一次无谓请求 */
-    if (this.platform.name === 'wechat' && this.rankAuth !== 'denied') {
+    if (this.platform.name === 'wechat') {
       this.platform.postOpenData({ type: 'showRank', tab: tab, w: 600, h: 520 });
     }
     MG.audio.play('click');

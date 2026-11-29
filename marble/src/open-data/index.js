@@ -16,6 +16,7 @@
   var viewH = 520;
   var visible = false;
   var loading = true;          /* 首次拉取未完成:此时不要显示"暂无好友" */
+  var failed = false;          /* 拉取报错:要和"确实没数据"区分开 */
 
   /* 三个榜单的元信息:单位、是否加正号、空态文案 */
   var TABS = {
@@ -127,10 +128,22 @@
     if (!list.length || !anyScore) {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.font = '22px sans-serif';
       ctx.fillStyle = '#9a9a9a';
-      /* 拉取还没回来时显示"读取中",否则首次进入会先闪一下"暂无好友" */
-      ctx.fillText(loading ? '正在读取好友战绩…' : tabMeta().empty, viewW / 2, viewH / 2);
+      if (loading) {
+        ctx.font = '22px sans-serif';
+        ctx.fillText('正在读取好友战绩…', viewW / 2, viewH / 2);
+      } else if (failed) {
+        /* 报错和"没人玩"是两回事,必须分开说,否则玩家长按着排查半天 */
+        ctx.font = '24px sans-serif';
+        ctx.fillStyle = '#c0503f';
+        ctx.fillText('好友战绩加载失败', viewW / 2, viewH / 2 - 18);
+        ctx.font = '19px sans-serif';
+        ctx.fillStyle = '#9a9a9a';
+        ctx.fillText('点右上角关闭后重新打开排行榜试试', viewW / 2, viewH / 2 + 16);
+      } else {
+        ctx.font = '22px sans-serif';
+        ctx.fillText(tabMeta().empty, viewW / 2, viewH / 2);
+      }
       return;
     }
 
@@ -200,21 +213,27 @@
   function fetchFriends() {
     if (!wx.getFriendCloudStorage) {
       loading = false;
+      failed = true;
       draw();
       return;
     }
     loading = true;
+    failed = false;
     draw();
     wx.getFriendCloudStorage({
       keyList: ['best_win', 'total_prizes', 'daily_best'],
       success: function (res) {
         rawFriends = (res && res.data) || [];
         loading = false;
+        failed = false;
         if (visible) draw();
       },
       fail: function () {
         rawFriends = [];
         loading = false;
+        /* 这里不吞掉错误:调不通(含未授权)要让玩家看到"加载失败",
+         * 而不是一句"暂无好友成绩"让他以为真没人玩。 */
+        failed = true;
         if (visible) draw();
       }
     });

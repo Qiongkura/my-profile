@@ -629,54 +629,39 @@
 
     /* ---------- 好友榜授权 ----------
      *
-     * 微信好友榜不是"登录"问题,而是 scope.WxFriendInteraction 授权:
-     *   - wx.getFriendCloudStorage 需要这个 scope,不授权就拉不到任何好友数据
-     *     (返回空数组,画面上就是"暂无好友成绩" —— 看起来像没人玩,其实是没授权)
-     *   - 只有主域能调 wx.authorize;开放数据域里没有这个接口
-     *   - 一旦授权或拒绝都会被记住,直到用户删除小程序,所以不必每次问
+     * 文档说 wx.getFriendCloudStorage 需要 scope.WxFriendInteraction,
+     * 但真机实测(2026-11):调 wx.authorize 申请它既不弹窗、也不产生
+     * 任何权限记录,getSetting 里压根没有这一项,设置页也没有对应开关。
+     * 也就是说这个 scope 在当前环境下申请不到,不能拿它当前置条件 ——
+     * 按"没授权就不拉"处理只会把本来能用的榜单挡死。
      *
-     * 策略:进排行页时先查 getSetting,没授权才弹窗。不放在启动时,
-     * 一上来就要朋友信息容易直接被拒。 */
-    api.friendScope = 'scope.WxFriendInteraction';
-
+     * 所以这里只做一件事:非阻塞地试一次。支持的环境会弹窗,
+     * 不支持的环境静默失败,两种情况都不影响真正去拉数据。 */
     api.ensureFriendAuth = function (cb) {
       cb = cb || function () { };
       if (name !== 'wechat' || !wx.authorize) { cb('unsupported'); return; }
+      /* 已经明确拒绝过就别再烦用户 */
       var ask = function () {
-        wx.authorize({
-          scope: 'scope.WxFriendInteraction',
-          success: function () { cb('ok'); },
-          /* 用户点拒绝 / 之前拒过:不要反复弹,引导去设置页自己开 */
-          fail: function () { cb('denied'); }
-        });
+        try {
+          wx.authorize({
+            scope: 'scope.WxFriendInteraction',
+            success: function () { cb('ok'); },
+            fail: function () { cb('denied'); }
+          });
+        } catch (e) { cb('unsupported'); }
       };
       if (!wx.getSetting) { ask(); return; }
       try {
         wx.getSetting({
           success: function (res) {
-            var au = (res && res.authSetting) || {};
-            var st = au['scope.WxFriendInteraction'];
-            if (st === true) cb('ok');
-            else if (st === false) cb('denied');
-            else ask();
+            var st = ((res && res.authSetting) || {})['scope.WxFriendInteraction'];
+            if (st === false) { cb('denied'); return; }
+            if (st === true) { cb('ok'); return; }
+            ask();
           },
           fail: ask
         });
       } catch (e) { ask(); }
-    };
-
-    /* 被拒过的用户只能自己进设置页打开,给个入口 */
-    api.openFriendAuthSetting = function (cb) {
-      cb = cb || function () { };
-      if (name !== 'wechat' || !wx.openSetting) { cb(false); return; }
-      try {
-        wx.openSetting({
-          success: function (res) {
-            cb(!!(res && res.authSetting && res.authSetting['scope.WxFriendInteraction']));
-          },
-          fail: function () { cb(false); }
-        });
-      } catch (e) { cb(false); }
     };
 
     api.getSharedCanvas = function () {
