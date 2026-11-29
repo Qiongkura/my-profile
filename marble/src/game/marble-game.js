@@ -102,7 +102,12 @@
     this._onToggleMute = function () { self.toggleMute(); };
     this._onCycleMusic = function () { self.cycleMusic(); };
     this._onBackHome = function () { self.backToMenu(); };
-    this._onPause = function () { self.state = 'pause'; self.stateT = 0; self.charging = false; MG.music.pause(); };
+    this._onPause = function () {
+      self.state = 'pause'; self.stateT = 0; self.charging = false;
+      /* 暂停先落盘:暂停页是最可能"直接杀进程"的地方 */
+      self.persistProgress();
+      MG.music.pause();
+    };
     this._onResume = function () { self.state = 'play'; self.stateT = 0; MG.music.play(); };
     this._onStartGame = function () { self.startGame(); };
     this._onStartDaily = function () { self.startDaily(); };
@@ -194,6 +199,13 @@
           self.sliderArmed = false;
           self._rankDragY = null;
           MG.music.suspend();
+          /* 切后台就落盘一次。
+           * 之前只在 endRound() 里写存档,而玩家很少打完整局 —— 切出去
+           * 被系统回收、或者直接杀掉进程,这一局的玩具球/图鉴/最高成绩
+           * 就全没了。玩家说的"刷新一下数据都没了"就是这个。
+           * 这里做的是"只增不减"的合并写:局内的 prizeBalls 还没并入
+           * prizeBallsTotal,所以要把两者相加后再存。 */
+          self.persistProgress();
         },
         function () {
           self._last = 0;
@@ -443,6 +455,8 @@
     this.charging = false;
     this.sliderArmed = false;
     this._rankDragY = null;
+    /* 回主菜单前落盘:这是"中途退出"的主要路径,不存就白打了 */
+    this.persistProgress();
     this.platform.postOpenData && this.platform.postOpenData({ type: 'hide' });
     this.state = 'menu';
     this.stateT = 0;
@@ -650,6 +664,41 @@
     if (!this.muted) MG.audio.play('click');
   };
 
+  /* 把当前进度合并写入本地存档(只增不减)。
+   *
+   * 调用时机:切后台、暂停、回主菜单、结算。
+   * 之前只在 endRound() 里写,而玩家很少打完整局 —— 切出去被系统回收,
+   * 或者直接杀进程,这一局拿到的玩具球/图鉴/最高成绩就全丢了。
+   *
+   * 关键:`prizeBalls` / `giftCards` 是"本局未结算"的数量,还没进
+   * `prizeBallsTotal`。所以这里存的是两者之和,但**不修改内存里的
+   * `prizeBallsTotal`** —— 结算时 endRound 会自己并进去。否则同一批
+   * 玩具球会被计算两次(存档里翻倍)。
+   * 读取时用 max(存档, 本次) 保证只增不减。 */
+  Game.prototype.persistProgress = function () {
+    if (this.demoMode) return;          /* 演示模式整局不入档 */
+    var s = this.platform.storage;
+    var prizes = this.prizeBallsTotal + (this.prizeBalls || 0);
+    var cards = this.giftCardsTotal + (this.giftCards || 0);
+    if (prizes > (s.get('mm_prizes', 0) | 0)) s.set('mm_prizes', prizes);
+    if (cards > (s.get('mm_cards', 0) | 0)) s.set('mm_cards', cards);
+
+    /* 最高单次:每日挑战不参与(和 endRound 的口径一致) */
+    if (this.mode !== 'daily' && this.maxWin > this.bestWin && this.maxWin > 0) {
+      this.bestWin = this.maxWin;
+      s.set('mm_bestwin', this.bestWin);
+    }
+    if (this.totalLaunches > (s.get('mm_total_launches', 0) | 0)) {
+      s.set('mm_total_launches', this.totalLaunches);
+    }
+    if (this.totalWins > (s.get('mm_total_wins', 0) | 0)) {
+      s.set('mm_total_wins', this.totalWins);
+    }
+    if (this.bestStreak > (s.get('mm_best_streak', 0) | 0)) {
+      s.set('mm_best_streak', this.bestStreak);
+    }
+  };
+
   Game.prototype.endRound = function () {
     if (this.roundEnded) return;
     this.roundEnded = true;
@@ -663,15 +712,12 @@
     }
     /* 每日挑战也照常给玩具球/礼品卡/图鉴(那是"赢了多少"的副产品),
      * 只是不参与"最大单次纪录"和好友排行 —— 每日棋盘每天固定,
-     * 上传到生涯排行会和常规对局混在一起比较,失去意义。 */
-    this.platform.storage.set('mm_prizes', this.prizeBallsTotal + this.prizeBalls);
-    this.platform.storage.set('mm_cards', this.giftCardsTotal + this.giftCards);
+     * 上传到生涯排行会和常规对局混在一起比较,失去意义。
+     *
+     * 存档写入统一走 persistProgress:它做 max 合并,并且把本局未结算的
+     * prizeBalls/giftCards 也算进去。这里再单独写一遍会和它打架。 */
     if (this.mode !== 'daily') {
       this.newRecord = this.maxWin > this.bestWin && this.maxWin > 0;
-      if (this.newRecord) {
-        this.bestWin = this.maxWin;
-        this.platform.storage.set('mm_bestwin', this.bestWin);
-      }
     }
     /* 每日挑战:记录当天最好成绩(按总赢取,不看单发) */
     if (this.mode === 'daily') {
@@ -686,6 +732,11 @@
     this.lastEarned = this.maxWin;
     this.prizeBallsTotal += this.prizeBalls;
     this.giftCardsTotal += this.giftCards;
+    /* 本局的量已并入 Total,清零避免 persistProgress 重复累加。
+     * 结算之后再切后台就不会把同一批玩具球又存一遍。 */
+    this.prizeBalls = 0;
+    this.giftCards = 0;
+    this.persistProgress();
     this.state = 'result';
     this.stateT = 0;
     /* 排行榜上报:每日挑战也要传 —— 好友榜有一个「今日」榜单,

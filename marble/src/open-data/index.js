@@ -91,12 +91,63 @@
     ctx.closePath();
   }
 
+  /* ================= 文字宽度:不信任 measureText =================
+   *
+   * 真机截图证据:共享画布上 ctx.measureText('好友战绩加载失败') 返回了一个
+   * 8 左右的值(真值 ≈ 192),导致按 (viewW - mw)/2 算出的起点正好落在画布
+   * 正中,文字从中间往右画、被右边裁掉。早期我写的 `if (!mw)` 兜底只挡住
+   * "返回 0",挡不住"返回一个垃圾小值" —— 这正是排行榜一直没修好的原因。
+   *
+   * 现在改成:自己按字符算一个**保守上界**,测量值只有在合理区间内才采信,
+   * 否则直接用估算。估算偏大只会让文字微微偏左,绝不会溢出。 */
+  function estimateWidth(text, size) {
+    var w = 0;
+    var s = String(text == null ? '' : text);
+    for (var i = 0; i < s.length; i++) {
+      /* CJK 按 1.2em(多数中文字体的字宽正好 1.0em,留 20% 余量);
+         半角按 0.62em(等宽数字/字母在 sans-serif 下约 0.5~0.6em) */
+      w += (s.charCodeAt(i) > 0x2e80 ? 1.2 : 0.62);
+    }
+    return w * size;
+  }
+
+  /* 取"可信宽度":测量值落在估算值的 0.6~1.5 倍之间才用,否则用估算。
+   * 上下界都要设 —— 真机上既出现过返回垃圾小值,也可能返回 0。 */
+  function textWidth(text, size) {
+    var est = estimateWidth(text, size);
+    var m = 0;
+    try {
+      var r = ctx.measureText(String(text == null ? '' : text));
+      m = (r && r.width) || 0;
+    } catch (e) { m = 0; }
+    if (!(m > est * 0.6 && m < est * 1.5)) return est;
+    /* 测量可信时也要和估算取大者:字体回退到更宽的字形时测量会偏小 */
+    return Math.max(m, est * 0.85);
+  }
+
   function draw() {
     if (!ctx) return;
-    if (sharedCanvas.width !== viewW || sharedCanvas.height !== viewH) {
-      sharedCanvas.width = viewW;
-      sharedCanvas.height = viewH;
+    /* 先把"画布真实尺寸"取出来,再决定要不要 resize。
+     *
+     * 注意变量提升:下面不能再写 `var viewW = ...` —— var 会被提升到函数
+     * 顶部,把外层的 viewW 遮蔽成 undefined,于是上面的
+     * `sharedCanvas.width !== viewW` 恒为真,又把画布宽设成 undefined,
+     * 之后所有坐标全变 NaN。这个坑踩过一次,这里用局部名 LW/LH 避开。 */
+    var LW = (sharedCanvas.width > 0 ? sharedCanvas.width : viewW) | 0;
+    var LH = (sharedCanvas.height > 0 ? sharedCanvas.height : viewH) | 0;
+    if (LW <= 0) LW = viewW || 600;
+    if (LH <= 0) LH = viewH || 520;
+
+    if (sharedCanvas.width !== LW || sharedCanvas.height !== LH) {
+      sharedCanvas.width = LW;
+      sharedCanvas.height = LH;
     }
+    /* 布局一律以画布真实尺寸为准,不信主域消息里传的 w/h。
+     * 两个域是独立 JS 环境,消息可能没送达、也可能在首次 draw 之后才到;
+     * 一旦画布尺寸和这两个变量不一致,按旧值居中的文字就会落在画布外 ——
+     * 玩家截图里"文字从中间往右被裁"正是这个。 */
+    viewW = LW;
+    viewH = LH;
     ctx.clearRect(0, 0, viewW, viewH);
 
     var list = [];
@@ -184,33 +235,33 @@
       ctx.textBaseline = 'middle';
       ctx.font = msgSize + 'px sans-serif';
       ctx.fillStyle = msgColor;
-      var mw = 0;
-      try {
-        var m = ctx.measureText(msg);
-        mw = (m && m.width) || 0;
-      } catch (e) { mw = 0; }
-      if (!mw) mw = msg.length * msgSize * 0.9;
-      var my = viewH / 2 + (subMsg ? -22 : 0);
-      /* 超宽就按比例缩字号,绝不让文字出界 */
-      if (mw > viewW - 40) {
-        var scale = (viewW - 40) / mw;
-        ctx.font = Math.max(12, Math.floor(msgSize * scale)) + 'px sans-serif';
-        try { mw = (ctx.measureText(msg) || {}).width || mw * scale; } catch (e) { mw = mw * scale; }
+      /* 安全绘制:先按估算缩字号,再用 fillText 的 maxWidth 硬兜底。
+       * maxWidth 由渲染引擎保证生效,不依赖 measureText 的准确性 ——
+       * 这是最后一道保险,即使前面所有估算都错了,文字也不会超出该宽度。 */
+      var avail = Math.max(40, viewW - 40);
+      var mw = textWidth(msg, msgSize);
+      if (mw > avail) {
+        msgSize = Math.max(12, Math.floor(msgSize * avail / mw));
+        ctx.font = msgSize + 'px sans-serif';
+        mw = textWidth(msg, msgSize);
       }
-      ctx.fillText(msg, Math.max(20, (viewW - mw) / 2), my);
+      /* 估算宽度可能仍偏大/偏小,统一用 avail 做 maxWidth 上限 */
+      var mdraw = Math.min(mw, avail);
+      var my = viewH / 2 + (subMsg ? -22 : 0);
+      ctx.fillText(msg, Math.max(20, (viewW - mdraw) / 2), my, avail);
 
       if (subMsg) {
-        ctx.font = '19px sans-serif';
+        var subSize = 19;
+        ctx.font = subSize + 'px sans-serif';
         ctx.fillStyle = '#9a9a9a';
-        var sw = 0;
-        try { sw = (ctx.measureText(subMsg) || {}).width || 0; } catch (e) { sw = 0; }
-        if (!sw) sw = subMsg.length * 19 * 0.9;
-        if (sw > viewW - 40) {
-          var s2 = (viewW - 40) / sw;
-          ctx.font = Math.max(11, Math.floor(19 * s2)) + 'px sans-serif';
-          try { sw = (ctx.measureText(subMsg) || {}).width || sw * s2; } catch (e) { sw = sw * s2; }
+        var sw = textWidth(subMsg, subSize);
+        if (sw > avail) {
+          subSize = Math.max(11, Math.floor(subSize * avail / sw));
+          ctx.font = subSize + 'px sans-serif';
+          sw = textWidth(subMsg, subSize);
         }
-        ctx.fillText(subMsg, Math.max(20, (viewW - sw) / 2), my + 38);
+        var sdraw = Math.min(sw, avail);
+        ctx.fillText(subMsg, Math.max(20, (viewW - sdraw) / 2), my + 38, avail);
       }
       return;
     }
@@ -290,13 +341,11 @@
       ctx.fillStyle = '#fff';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      var nw = 0;
-      try { nw = (ctx.measureText(note) || {}).width || 0; } catch (e) { nw = 0; }
-      if (!nw) nw = note.length * 17 * 0.6;
+      var nw = textWidth(note, 17);
       if (nw > viewW - 24) {
         var ns = (viewW - 24) / nw;
         ctx.font = Math.max(10, Math.floor(17 * ns)) + 'px sans-serif';
-        try { nw = (ctx.measureText(note) || {}).width || nw * ns; } catch (e) { nw = nw * ns; }
+        nw = textWidth(note, Math.max(10, Math.floor(17 * ns)));
       }
       ctx.fillText(note, Math.max(12, (viewW - nw) / 2), by + bh / 2);
     }
