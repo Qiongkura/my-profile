@@ -299,6 +299,7 @@
      * 这里直接清掉,而不是靠 round 比对 —— onResize 会在 round 不变的情况下
      * 重建棋盘,只比 round 会让表陈旧,演示模式就会打偏。 */
     this._demoTable = null;
+    this._demoTables = null;
 
     this.world = new MG.physics.World({
       gravity: CFG.gravity, maxSpeed: CFG.maxSpeed, airDrag: CFG.airDrag
@@ -543,12 +544,20 @@
        * 会 buildBoard(1),那张表立刻作废,还得再建一次。
        * 真实路径是:主菜单开关 → 开始游戏 → buildBoard(1) 末尾预建,
        * 建表开销落在转场里,第一发不卡。 */
-      if (this.round > 0) this._buildDemoTable();
+      if (this.round > 0) {
+        this._buildDemoTable();
+        /* 亮灯池从"全部 13 洞"收窄到"表能命中的洞",现有亮灯可能躺在池外,
+         * 必须立刻重排一次,否则这一发会因为够不到亮灯洞而失手。 */
+        if (this.state === 'play') this.applyLit(true);
+      }
       this.fxLabel(this.view.W / 2, 200, '演示模式已开启(成绩不计入存档与排行)', {
         size: 22, color: '#8affb0', life: 2.0
       });
     } else {
       this._demoTable = null;
+      this._demoTables = null;
+      this.litOrder = null;               /* 退出后亮灯池恢复全洞,旧顺序作废 */
+      if (this.state === 'play') this.applyLit(true);
       this.fxLabel(this.view.W / 2, 200, '演示模式已关闭', { size: 22, color: '#fff8ea', life: 1.4 });
     }
   };
@@ -711,21 +720,54 @@
   /* 应用亮灯:每发只重排熄灭顺序一次,切档时只改变取前 N 个。
    * 早先每次切档都重新随机,玩家可反复横跳把亮灯刷到有利洞口(零成本无限刷新)。
    * 现在 litOrder 固定,切档只改变亮几个,位置不再随切档变化。
-   * reshuffle=true 用于球落定/开局/续命等"新一发"时机。 */
+   * reshuffle=true 用于球落定/开局/续命等"新一发"时机。
+   *
+   * 演示模式特例:亮灯洞只在"三档表能命中的洞"里挑。演示模式必须 100% 必中,
+   * 而表不可能覆盖全部 13 洞(见 _buildDemoTable 的说明),所以让亮灯迁就表,
+   * 而不是让表去追亮灯。这样每个亮灯洞至少有一条已验证的弹道,必中由构造保证。
+   * 玩家的实际体验完全不受影响 —— 亮灯依然是从洞里随机挑的,只是池子小一点。
+   *
+   * 用 _litPoolSig 而不是 litOrder.length !== holes.length 来判断"顺序是否陈旧":
+   * 演示模式的池子本来就不是 13 个,拿长度比会每次切档都误判成陈旧并重排,
+   * 正好破坏上面"切档不重排"的规则。 */
   Game.prototype.applyLit = function (reshuffle) {
     var holes = this.board.holes;
     var i;
-    if (reshuffle || !this.litOrder || this.litOrder.length !== holes.length) {
-      var order = [];
-      for (i = 0; i < holes.length; i++) order.push(i);
+    var litN = Math.min(this.tier().lit, holes.length);
+
+    var pool = null;
+    if (this.demoMode && this._demoTables) {
+      pool = this._demoReachable();
+      /* 池子比需要亮的还少就别用了(理论上不会:DEMO_COVER=6 > 最大亮灯 5),
+       * 宁可退回全洞亮,也不要画出比档位少的灯 */
+      if (pool.length < litN) pool = null;
+    }
+    var sig = pool ? 'd:' + pool.join(',') : 'all';
+
+    if (reshuffle || !this.litOrder || this._litPoolSig !== sig) {
+      var order = pool ? pool.slice() : [];
+      if (!pool) for (i = 0; i < holes.length; i++) order.push(i);
       for (i = order.length - 1; i > 0; i--) {
         var k = Math.floor(Math.random() * (i + 1));
         var tmp = order[i]; order[i] = order[k]; order[k] = tmp;
       }
       this.litOrder = order;
+      this._litPoolSig = sig;
     }
+
+    /* 兜底:池子刚变小(比如切到亮灯更多的档)时,顺序可能不够长 */
+    if (this.litOrder.length < litN) {
+      var all = [];
+      for (i = 0; i < holes.length; i++) all.push(i);
+      for (i = all.length - 1; i > 0; i--) {
+        var k2 = Math.floor(Math.random() * (i + 1));
+        var t2 = all[i]; all[i] = all[k2]; all[k2] = t2;
+      }
+      this.litOrder = all;
+      this._litPoolSig = 'all';
+    }
+
     for (i = 0; i < holes.length; i++) holes[i].lit = false;
-    var litN = Math.min(this.tier().lit, holes.length);
     for (i = 0; i < litN; i++) holes[this.litOrder[i]].lit = true;
   };
 
@@ -868,7 +910,7 @@
     this._demoTarget = null;   /* 每发都重置,避免上一发残留 */
 
     if (this.demoMode) {
-      var shot = this._demoShot();
+      var shot = this._demoShot(power);
       if (shot) {
         spawnX = shot.params.x;
         spawnVx = shot.params.vx;
@@ -1015,65 +1057,147 @@
     return -1;
   };
 
-  /* 建"洞 → 发射参数"表。
+  /* 建"洞 → 发射参数"表,按蓄力档分三张。
    *
-   * 枚举策略:先只用一档蓄力扫横向抖动,覆盖不全再换下一档蓄力。
-   * 实测单靠 p=0.55 这一档(配合 33 个 jx × 3 个速度系数)就能命中全部 13 个洞,
-   * 所以正常情况只需约 100 次预演;扫满多档只是兜底,防止某个布局刚好缺洞。
+   * 为什么按档分:演示模式下如果只用一张表,不同蓄力都会飞到同一个洞 ——
+   * 玩家感觉"力度根本没用"。分档后低/中/高三张表,玩家按多大力就查哪张表,
+   * 弹道真的不一样。
    *
-   * 只扫 jx/k 不扫 p 的意义:预演是最贵的操作(每次约 1.3ms),
-   * 砍掉蓄力维度直接把建表耗时从 140ms 降到 20ms 量级。 */
+   * 关键约束(踩过坑):**不要试图覆盖全部 13 个洞**。
+   * 实测三张表各扫满 17 个横向抖动 × 3 个速度系数,并集仍有棋盘只到 12 洞;
+   * 那个缺的洞深扫 8718 次才找到一条弹道,等于 11 秒。所以"表覆盖全洞 =
+   * 必中"这个前提本身不成立,覆盖率再高也只是把失败概率压小,压不到 0。
+   *
+   * 现在的做法是反过来:每档只建 DEMO_COVER 个洞(约 39ms,最差 36 次预演),
+   * 再让 applyLit 只在"三档表的并集"里挑亮灯洞 —— 每个亮灯洞按定义都至少
+   * 被一张表能命中,所以必中是由构造保证的,与覆盖率无关。
+   *
+   * 成本对比:覆盖 13 洞 337ms、覆盖 6 洞 39ms。省下的 300ms 换来
+   * "开局第一发绝不失手",这才是演示模式的底线。 */
+  var DEMO_POWERS = [0.42, 0.7, 0.95];   /* 低 / 中 / 高 */
+  var DEMO_POWER_LO = [0, 0.56, 0.83];   /* 各档适用的蓄力下界 */
+  var DEMO_POWER_HI = [0.56, 0.83, 1.01];
+  /* 每档建几个洞。必须 >= 最大亮灯数(tiers 里最大 lit 是 5),
+   * 否则 ×2 档亮 5 个洞时池子不够用。6 留一个余量。 */
+  var DEMO_COVER = 6;
+
+  /* 同步建全部三档。39ms 量级,落在开局/重开/resize 的转场里。
+   * 早先是增量构建(每帧 3.5ms 预算),但它让"开局第一发"可能撞上还没
+   * 建完的表 —— 演示模式的必中保证就此破功。确定性比省这 39ms 重要。 */
   Game.prototype._buildDemoTable = function () {
     var b = this.board;
     if (!b) return;
-    var table = new Array(b.holeN);
     var y = b.lane.spawn.y;
-    var found = 0;
     var ks = [0.985, 1.0, 1.015];
-    var powers = [0.55, 1.0, 0.7, 0.85, 0.62, 0.92, 0.48, 0.78];
-    var pi, jx, si, ki, pr, idx, p;
+    var tiers = [];
+    var i, jx, si, ki, pr, idx;
 
-    for (pi = 0; pi < powers.length && found < b.holeN; pi++) {
-      p = powers[pi];
-      for (jx = 0; jx <= 16 && found < b.holeN; jx++) {
-        for (si = 0; si < (jx === 0 ? 1 : 2) && found < b.holeN; si++) {
-          for (ki = 0; ki < ks.length && found < b.holeN; ki++) {
-            pr = this._demoParams(p, jx * (si === 0 ? 1 : -1), ks[ki]);
+    for (i = 0; i < DEMO_POWERS.length; i++) {
+      var table = new Array(b.holeN);
+      var found = 0;
+      for (jx = 0; jx <= 16 && found < DEMO_COVER; jx++) {
+        for (si = 0; si < (jx === 0 ? 1 : 2) && found < DEMO_COVER; si++) {
+          for (ki = 0; ki < ks.length && found < DEMO_COVER; ki++) {
+            pr = this._demoParams(DEMO_POWERS[i], jx * (si === 0 ? 1 : -1), ks[ki]);
             idx = this._predictHole(pr.x, y, pr.vx, pr.vy);
-            if (idx >= 0 && !table[idx]) {
-              table[idx] = pr;
-              found++;
-            }
+            if (idx >= 0 && !table[idx]) { table[idx] = pr; found++; }
           }
         }
       }
+      tiers.push({ table: table, found: found, p: DEMO_POWERS[i] });
     }
 
-    this._demoTable = table;
+    /* 再压一张并集表(洞下标 → 参数),取第一个能命中该洞的档。
+     * 这不是给 _demoShot 用的(它要按蓄力选档),而是给"给定洞、要一组参数"
+     * 的场景用,比如轨迹回放的复现、以及测试里注入固定参数。
+     * 用并集而不是某单档,是因为单档都覆盖不到 13 洞。 */
+    var flat = new Array(b.holeN);
+    for (i = 0; i < tiers.length; i++) {
+      for (var h = 0; h < b.holeN; h++) {
+        if (!flat[h] && tiers[i].table[h]) flat[h] = tiers[i].table[h];
+      }
+    }
+
+    this._demoTables = tiers;
+    this._demoTable = flat;
   };
 
-  /* 当前亮灯布局下,挑一个洞 + 给出能落进它的发射参数。
-   * 表里存的是「洞下标 → 能落进它的发射参数」,与"亮几个洞"完全无关,
-   * 所以换档不需要重建表 —— 早期版本按 tier().lit 做失效,
-   * 导致换档后第一次发射要现场重建(实测卡 90ms),已移除该条件。
-   *
-   * 表的失效统一由 buildBoard() 负责清空(换局 / resize 都会走那里),
-   * 所以这里只做一次空值兜底:正常路径下表一定已经在转场期建好了。 */
-  Game.prototype._demoShot = function () {
+  /* 三档表的并集:演示模式下亮灯只从这里挑,保证每个亮灯洞都可达。
+   * 走一遍 13 洞 × 3 档,与建表相比可忽略不计。 */
+  Game.prototype._demoReachable = function () {
     var b = this.board;
-    if (!this._demoTable) this._buildDemoTable();
-    var t = this._demoTable;
-    if (!t) return null;
-
-    var pool = [];
-    var i;
-    for (i = 0; i < b.holes.length; i++) {
-      if (b.holes[i].lit && t[i]) pool.push(i);
+    var tiers = this._demoTables;
+    var out = [];
+    if (!b || !tiers) return out;
+    for (var i = 0; i < b.holes.length; i++) {
+      for (var t = 0; t < tiers.length; t++) {
+        if (tiers[t] && tiers[t].table && tiers[t].table[i]) { out.push(i); break; }
+      }
     }
-    if (!pool.length) return null;
+    return out;
+  };
 
-    var pick = pool[Math.floor(Math.random() * pool.length)];
-    return { idx: pick, params: t[pick] };
+  /* 演示模式:按玩家真实蓄力发射,并保证落进亮灯洞。
+   *
+   * 早先版本从表里随机取一组参数,蓄力被完全忽略 —— 观感像放录像,
+   * 每次多大力都飞同一处。现在按蓄力选档(低/中/高),各档是独立建的表,
+   * 所以蓄力真的会改变弹道。
+   *
+   * 必中为什么成立:applyLit 已经保证亮灯洞全部落在"三档表的并集"里
+   * (见 applyLit 的说明),所以池子永远非空。这里的选档只决定"用哪一档
+   * 的参数打这个洞",不影响能不能进 —— 那是构造保证的。
+   *
+   * 兜底链(仅用于极端情况,正常路径走第 1 步):
+   *   1. 玩家蓄力对应的那一档 → 用它(力度完全保真)
+   *   2. 该档没覆盖亮灯洞 → 换相邻档
+   *   3. 全都没有 → 任意档任意亮灯洞(表刚重建/刚开关演示的瞬间) */
+  Game.prototype._demoShot = function (power) {
+    var b = this.board;
+    if (!this._demoTables) this._buildDemoTable();
+    var tiers = this._demoTables;
+    if (!tiers || !tiers.length) return null;
+
+    var p = (power == null ? 0.55 : power);
+    p = p < 0 ? 0 : (p > 1 ? 1 : p);
+
+    /* 选档:找到 p 落在哪个区间 */
+    var want = 0;
+    for (var ti = 0; ti < DEMO_POWERS.length; ti++) {
+      if (p >= DEMO_POWER_LO[ti] && p < DEMO_POWER_HI[ti]) { want = ti; break; }
+    }
+
+    /* 按"离目标档的距离"依次尝试,先近后远 */
+    var order = [];
+    for (var d = 0; d < DEMO_POWERS.length; d++) {
+      if (want - d >= 0) order.push(want - d);
+      if (d > 0 && want + d < DEMO_POWERS.length) order.push(want + d);
+    }
+
+    var i;
+    for (var oi = 0; oi < order.length; oi++) {
+      var tier = tiers[order[oi]];
+      if (!tier || !tier.table) continue;
+      var pool = [];
+      for (i = 0; i < b.holes.length; i++) {
+        if (b.holes[i].lit && tier.table[i]) pool.push(i);
+      }
+      if (pool.length) {
+        var pick = pool[Math.floor(Math.random() * pool.length)];
+        return { idx: pick, params: tier.table[pick], exact: (order[oi] === want) };
+      }
+    }
+
+    /* 极端兜底:所有档都没覆盖亮灯洞时,取任意一张表里任意一个洞 */
+    for (oi = 0; oi < tiers.length; oi++) {
+      var t2 = tiers[oi];
+      if (!t2 || !t2.table) continue;
+      for (i = 0; i < b.holes.length; i++) {
+        if (b.holes[i].lit && t2.table[i]) {
+          return { idx: i, params: t2.table[i], exact: false };
+        }
+      }
+    }
+    return null;
   };
 
   /* ================= 物理事件 ================= */

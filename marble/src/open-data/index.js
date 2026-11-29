@@ -126,23 +126,57 @@
     }
 
     if (!list.length || !anyScore) {
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#9a9a9a';
+      /* 这里不用 textAlign='center' 居中画提示。
+       * 真机上出现过 textAlign 没生效、文字从中间往右溢出并被裁掉的情况
+       * (基础库对共享画布上下文的状态重置不一致)。改成自己算宽度、
+       * 按 x 为中心左起点绘制,不依赖 context 的对齐状态。 */
+      var msg = '';
+      var msgColor = '#9a9a9a';
+      var msgSize = 22;
+      var subMsg = '';
       if (loading) {
-        ctx.font = '22px sans-serif';
-        ctx.fillText('正在读取好友战绩…', viewW / 2, viewH / 2);
+        msg = '正在读取好友战绩…';
       } else if (failed) {
         /* 报错和"没人玩"是两回事,必须分开说,否则玩家长按着排查半天 */
-        ctx.font = '24px sans-serif';
-        ctx.fillStyle = '#c0503f';
-        ctx.fillText('好友战绩加载失败', viewW / 2, viewH / 2 - 18);
+        msg = '好友战绩加载失败';
+        msgColor = '#c0503f';
+        msgSize = 24;
+        subMsg = '请稍后重试';
+      } else {
+        msg = tabMeta().empty;
+      }
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.font = msgSize + 'px sans-serif';
+      ctx.fillStyle = msgColor;
+      var mw = 0;
+      try {
+        var m = ctx.measureText(msg);
+        mw = (m && m.width) || 0;
+      } catch (e) { mw = 0; }
+      if (!mw) mw = msg.length * msgSize * 0.9;
+      var my = viewH / 2 + (subMsg ? -22 : 0);
+      /* 超宽就按比例缩字号,绝不让文字出界 */
+      if (mw > viewW - 40) {
+        var scale = (viewW - 40) / mw;
+        ctx.font = Math.max(12, Math.floor(msgSize * scale)) + 'px sans-serif';
+        try { mw = (ctx.measureText(msg) || {}).width || mw * scale; } catch (e) { mw = mw * scale; }
+      }
+      ctx.fillText(msg, Math.max(20, (viewW - mw) / 2), my);
+
+      if (subMsg) {
         ctx.font = '19px sans-serif';
         ctx.fillStyle = '#9a9a9a';
-        ctx.fillText('点右上角关闭后重新打开排行榜试试', viewW / 2, viewH / 2 + 16);
-      } else {
-        ctx.font = '22px sans-serif';
-        ctx.fillText(tabMeta().empty, viewW / 2, viewH / 2);
+        var sw = 0;
+        try { sw = (ctx.measureText(subMsg) || {}).width || 0; } catch (e) { sw = 0; }
+        if (!sw) sw = subMsg.length * 19 * 0.9;
+        if (sw > viewW - 40) {
+          var s2 = (viewW - 40) / sw;
+          ctx.font = Math.max(11, Math.floor(19 * s2)) + 'px sans-serif';
+          try { sw = (ctx.measureText(subMsg) || {}).width || sw * s2; } catch (e) { sw = sw * s2; }
+        }
+        ctx.fillText(subMsg, Math.max(20, (viewW - sw) / 2), my + 38);
       }
       return;
     }
