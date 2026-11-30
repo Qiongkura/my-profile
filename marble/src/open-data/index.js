@@ -14,6 +14,10 @@
   var scrollY = 0;
   var viewW = 600;
   var viewH = 520;
+  /* 实际用到的画布区域(像素)。真机上画布尺寸改不动,只能按它的比例缩放,
+   * 主域按这个矩形采样。draw() 里算出,主域用同一套公式,不需要额外消息。 */
+  var usedW = 600;
+  var usedH = 520;
   var visible = false;
   var loading = true;          /* 首次拉取未完成:此时不要显示"暂无好友" */
   var failed = false;          /* 拉取报错:要和"确实没数据"区分开 */
@@ -163,29 +167,56 @@
 
   function draw() {
     if (!ctx) return;
-    /* ===== 尺寸:只负责"尽量把画布设成目标大小",不负责纠偏 =====
+    /* ===== 尺寸:画布改不动,就按它的比例缩放排版 =====
      *
-     * 玩家真机截图反推出来的现场:贴图框 600×520,共享画布却是 600×875,
-     * 内容按 875 排版后被 drawImage 压了 0.594 倍 —— 行距 94 变 55.8。
+     * 1.2.10 的真机截图给出了决定性证据:右上角印出「画布402×874」。
+     * 这说明主域要求的 600×520 根本没生效 —— 平台拒绝改共享画布尺寸,
+     * 画布始终等于屏幕像素(402×874)。
      *
-     * 这里先照常把画布设成目标尺寸。但真机上这个 resize 不一定生效,
-     * 所以**不能再指望它**:纠偏的责任在主域 —— 它用 9 参数 drawImage
-     * 只采样「我们声明的这块区域」,画布比它大也不会被拉伸。
+     * 后果有两层:
+     *   1. 按 600 宽排版 → x 从 402 到 600 的内容全在画布外,被裁掉。
+     *      分数列画在 x≈568,正好落在这个区间 —— 这就是"分数列消失"。
+     *   2. 主域再把 402×874 拉伸进 600×520 → 横向 ×1.49、纵向 ×0.595,
+     *      字就变得又矮又宽。
      *
-     * 也就是说:只要有声明尺寸大于画布,这里画的左上角 TW×TH 区域
-     * 就一定会被原比例贴上去。布局一律按 TW×TH 算,不按画布尺寸算。 */
-    var TW = viewW > 0 ? viewW : 600;      /* 目标 = 主域贴图框 */
+     * 正确做法:承认画布尺寸不可改,把目标尺寸 600×520 等比缩放进画布
+     * 实际能容纳的范围,用 setTransform 做一次整体缩放。这样:
+     *   - 画面完全落在画布内,不会被裁
+     *   - 主域只采样「用到的这块区域」,不会被拉伸
+     * 用一个统一的 k,保证比例不变(不压扁)。 */
+    var TW = viewW > 0 ? viewW : 600;      /* 目标逻辑尺寸 = 主域贴图框 */
     var TH = viewH > 0 ? viewH : 520;
     viewW = TW;
     viewH = TH;
 
+    /* 先尝试把画布设成目标尺寸 —— 改得动最好,改不动也无所谓 */
     if (sharedCanvas.width !== TW || sharedCanvas.height !== TH) {
-      sharedCanvas.width = TW;
-      sharedCanvas.height = TH;
+      try {
+        sharedCanvas.width = TW;
+        sharedCanvas.height = TH;
+      } catch (e) { }
     }
-    /* resize 生效后画布就是 TW×TH;没生效则画布更大,主域会裁剪采样。
-     * 两种情况都按 TW×TH 的坐标系绘制即可。 */
-    ctx.clearRect(0, 0, TW, TH);
+
+    /* 读回真实尺寸:平台可能拒绝修改 */
+    var AW = (sharedCanvas.width | 0) || TW;
+    var AH = (sharedCanvas.height | 0) || TH;
+
+    /* 等比缩放:取两个方向的较小值,保证整块目标区域都装得下。
+     * 不取较大值 —— 那会让一个方向溢出被裁。 */
+    var k = Math.min(AW / TW, AH / TH);
+    if (!(k > 0) || !isFinite(k)) k = 1;
+
+    usedW = Math.round(TW * k);
+    usedH = Math.round(TH * k);
+
+    /* 整体缩放 + 清屏(清屏用画布真实尺寸,避免残留) */
+    try {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, AW, AH);
+      if (k !== 1) ctx.setTransform(k, 0, 0, k, 0, 0);
+    } catch (e) {
+      ctx.clearRect(0, 0, AW, AH);
+    }
 
     var list = [];
     var i;

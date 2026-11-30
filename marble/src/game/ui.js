@@ -982,25 +982,25 @@
       /* 加载中 / 失败 / 空态都由开放数据域自己画在共享画布上 ——
        * 它才知道 getFriendCloudStorage 到底成没成功。主域只负责把画布贴上来。
        *
-       * 这里用 9 参数 drawImage,只采样「我们声明的 boxW×boxH 区域」,
-       * 而不是把整张画布拉伸过去。原因:
-       *   真机上开放数据域把共享画布 resize 到 600×520 不一定生效,
-       *   画布可能停在 600×875。若用 5 参数 drawImage(sc, bx,by,boxW,boxH),
-       *   整张 875 高的画布会被压进 520 —— 纵向压缩 0.594,就是"字被压扁"。
-       *   9 参数只取左上角 600×520 那块,画布再大也不影响比例。
+       * 关键:真机上共享画布**改不动尺寸**,它始终等于屏幕像素
+       * (玩家截图里是 402×874,右上角印出来了)。开放数据域那边把
+       * 逻辑尺寸 600×520 等比缩放进画布,实际只用到中间一块矩形。
        *
-       * 取 min 是必须的:万一画布比声明区域还小,采样范围不能超出画布,
-       * 否则会采到空白。 */
+       * 所以这里必须只采样那一块,并且用完全相同的缩放系数 ——
+       * 两个域各算一遍,不能靠传消息(消息可能没到,而且每帧都传太重)。
+       *
+       * 曾经踩过的坑:直接 drawImage(sc, bx,by,boxW,boxH) 把整张
+       * 402×874 拉伸进 600×520,横向 ×1.49、纵向 ×0.595 —— 字又矮又宽,
+       * 而画在 x≈568 的分数列因为超出 402 直接被裁掉,整列消失。 */
       var sc = game.platform.getSharedCanvas();
       if (sc && sc.width > 0 && sc.height > 0) {
-        var sw = Math.min(sc.width, Math.round(boxW));
-        var sh = Math.min(sc.height, Math.round(boxH));
+        var kk = Math.min(sc.width / boxW, sc.height / boxH);
+        if (!(kk > 0) || !isFinite(kk)) kk = 1;
+        var sw = Math.min(sc.width, Math.round(boxW * kk));
+        var sh = Math.min(sc.height, Math.round(boxH * kk));
         ctx.save();
         rr(ctx, bx, by, boxW, boxH, 18);
         ctx.clip();
-        /* 9 参数:从画布左上角取 sw×sh,贴到盒子左上角的同比例区域。
-         * 画布和声明尺寸一致时(正常情况)这等价于整张贴图;
-         * 画布更大时(真机 resize 未生效)只取左上角,不会被压缩。 */
         ctx.drawImage(sc, 0, 0, sw, sh, bx, by, boxW, boxH);
         ctx.restore();
       } else {
@@ -1021,14 +1021,18 @@
 
       /* 版本号 + 共享画布真实尺寸,画在卡片右上角。
        *
-       * 尺寸这一项是给排查用的:排行榜"压扁"的根因就是共享画布尺寸和这个
-       * 贴图框不一致,被 drawImage 拉伸。把画布尺寸印在界面上,以后一张截图
-       * 就能判断画布有没有被正确 resize,不用再靠行距反推。
-       *
-       * 放右上角而不是底部:底部「我的纪录」和「返回」按钮之间只剩 36px,
-       * 塞不下第三行。 */
+       * 这一行是排查用的关键证据:1.2.10 的真机截图就是靠它发现
+       * 「画布402×874」—— 画布尺寸改不动,这才是分数列消失和压扁的根因。
+       * 同时印出缩放系数 k,一眼能看出有没有发生缩放。 */
       var scTag = game.platform.getSharedCanvas();
-      var cvTxt = (scTag && scTag.width > 0) ? ((scTag.width | 0) + '×' + (scTag.height | 0)) : '未就绪';
+      var cvTxt;
+      if (scTag && scTag.width > 0) {
+        var kk2 = Math.min(scTag.width / boxW, scTag.height / boxH);
+        cvTxt = (scTag.width | 0) + '×' + (scTag.height | 0)
+          + ' ×' + kk2.toFixed(2);
+      } else {
+        cvTxt = '未就绪';
+      }
       ctx.save();
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
