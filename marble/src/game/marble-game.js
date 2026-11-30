@@ -521,7 +521,14 @@
     if (this.rankTab === tab) return;
     this.rankTab = tab;
     if (this.platform.name === 'wechat') {
-      this.platform.postOpenData({ type: 'showRank', tab: tab, w: 600, h: 520 });
+      /* tabOnly:切 tab 只换视角,数据没变 —— 让开放数据域重画即可。
+       * 之前这里也发完整 showRank,导致每点一次 tab 就拉一次好友数据,
+       * 来回切几下就撞上微信的频率限制(真机报过 meet frequency limit)。
+       * 尺寸用已经算好的真实值,别再写死 600×520。 */
+      this.platform.postOpenData({
+        type: 'showRank', tab: tab, tabOnly: true,
+        w: this._rankW || 600, h: this._rankH || 520
+      });
     }
     MG.audio.play('click');
   };

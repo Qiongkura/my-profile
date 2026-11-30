@@ -91,38 +91,74 @@
     ctx.closePath();
   }
 
-  /* ================= 文字宽度:不信任 measureText =================
+  /* ================= 文字绘制:完全不用 textAlign / measureText =================
    *
-   * 真机截图证据:共享画布上 ctx.measureText('好友战绩加载失败') 返回了一个
-   * 8 左右的值(真值 ≈ 192),导致按 (viewW - mw)/2 算出的起点正好落在画布
-   * 正中,文字从中间往右画、被右边裁掉。早期我写的 `if (!mw)` 兜底只挡住
-   * "返回 0",挡不住"返回一个垃圾小值" —— 这正是排行榜一直没修好的原因。
+   * 真机证据(两张截图对比):
+   *   1. 错误提示从画布正中往右画、被裁 → 起点算成了 viewW/2
+   *   2. 分数列整列消失 → 分数是用 textAlign='right' 画在 x=viewW-32 的,
+   *      而真机上 textAlign 恒等于 'left',于是文字从 568 往外画,看不见
    *
-   * 现在改成:自己按字符算一个**保守上界**,测量值只有在合理区间内才采信,
-   * 否则直接用估算。估算偏大只会让文字微微偏左,绝不会溢出。 */
+   * 结论:微信开放数据域的共享画布上,textAlign 和 measureText 都不生效
+   * (基础库对上下文状态的重置不一致,也不支持文本度量)。
+   * 所以这里彻底不用这两个 API:
+   *   - 宽度:按字符自己算(CJK 1.0em / 半角 0.6em)
+   *   - 对齐:自己把 x 算成左起点
+   * 唯一的例外是 fillText 的 maxWidth 参数,那个由渲染引擎保证生效。
+   *
+   * 顺带一提:全角中文正好是 1.0em 宽,不是 0.9 或 1.2 —— 之前按 1.2 估
+   * 会把文字算宽 20%,居中后整体偏左,看起来也不对。 */
   function estimateWidth(text, size) {
     var w = 0;
     var s = String(text == null ? '' : text);
     for (var i = 0; i < s.length; i++) {
-      /* CJK 按 1.2em(多数中文字体的字宽正好 1.0em,留 20% 余量);
-         半角按 0.62em(等宽数字/字母在 sans-serif 下约 0.5~0.6em) */
-      w += (s.charCodeAt(i) > 0x2e80 ? 1.2 : 0.62);
+      var c = s.charCodeAt(i);
+      /* CJK 统一表意文字/全角标点:1.0em;其余(拉丁、数字、半角)约 0.6em */
+      w += (c > 0x2e80 && c !== 0x2018 && c !== 0x2019 && c !== 0x201c && c !== 0x201d) ? 1 : 0.6;
     }
     return w * size;
   }
 
-  /* 取"可信宽度":测量值落在估算值的 0.6~1.5 倍之间才用,否则用估算。
-   * 上下界都要设 —— 真机上既出现过返回垃圾小值,也可能返回 0。 */
+  /* 在任何情况下都不返回 NaN / 0 的宽度 */
   function textWidth(text, size) {
-    var est = estimateWidth(text, size);
-    var m = 0;
-    try {
-      var r = ctx.measureText(String(text == null ? '' : text));
-      m = (r && r.width) || 0;
-    } catch (e) { m = 0; }
-    if (!(m > est * 0.6 && m < est * 1.5)) return est;
-    /* 测量可信时也要和估算取大者:字体回退到更宽的字形时测量会偏小 */
-    return Math.max(m, est * 0.85);
+    var w = estimateWidth(text, size);
+    if (!(w > 0)) w = size * 0.5;
+    return w;
+  }
+
+  /* 左对齐画:直接给左起点 */
+  function drawLeft(text, x, y, size, color, bold, maxW) {
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = (bold ? 'bold ' : '') + size + 'px sans-serif';
+    ctx.fillStyle = color;
+    var w = textWidth(text, size);
+    var mw = maxW > 0 ? maxW : 0;
+    if (mw > 0 && w > mw) {
+      /* 超宽:先缩字号,再用 maxWidth 兜底 */
+      var ns = Math.max(9, Math.floor(size * mw / w));
+      ctx.font = (bold ? 'bold ' : '') + ns + 'px sans-serif';
+      w = textWidth(text, ns);
+      ctx.fillText(String(text), x, y, mw);
+      return Math.min(w, mw);
+    }
+    ctx.fillText(String(text), x, y, mw > 0 ? mw : undefined);
+    return w;
+  }
+
+  /* 居中画:自己算左起点,不依赖 textAlign='center' */
+  function drawCenter(text, cx, y, size, color, bold, maxW) {
+    var w = textWidth(text, size);
+    if (w > cx * 2 - 20) w = cx * 2 - 20;      /* 不超出画布左右 10px */
+    var x = Math.max(10, cx - w / 2);
+    return drawLeft(text, x, y, size, color, bold, w);
+  }
+
+  /* 右对齐画:自己算左起点 = 右边界 - 文字宽 */
+  function drawRight(text, rightX, y, size, color, bold) {
+    var w = textWidth(text, size);
+    var x = rightX - w;
+    if (x < 10) x = 10;                        /* 太窄就退化为左对齐,不让它出界 */
+    return drawLeft(text, x, y, size, color, bold, rightX - x);
   }
 
   function draw() {
@@ -231,37 +267,14 @@
         msg = tabMeta().empty;
       }
 
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.font = msgSize + 'px sans-serif';
-      ctx.fillStyle = msgColor;
-      /* 安全绘制:先按估算缩字号,再用 fillText 的 maxWidth 硬兜底。
-       * maxWidth 由渲染引擎保证生效,不依赖 measureText 的准确性 ——
-       * 这是最后一道保险,即使前面所有估算都错了,文字也不会超出该宽度。 */
+      /* 用 drawCenter:自己算左起点,完全不依赖 textAlign。
+       * 真机上 textAlign 不生效,直接写 viewW/2 会让文字从中间往右画。 */
       var avail = Math.max(40, viewW - 40);
-      var mw = textWidth(msg, msgSize);
-      if (mw > avail) {
-        msgSize = Math.max(12, Math.floor(msgSize * avail / mw));
-        ctx.font = msgSize + 'px sans-serif';
-        mw = textWidth(msg, msgSize);
-      }
-      /* 估算宽度可能仍偏大/偏小,统一用 avail 做 maxWidth 上限 */
-      var mdraw = Math.min(mw, avail);
       var my = viewH / 2 + (subMsg ? -22 : 0);
-      ctx.fillText(msg, Math.max(20, (viewW - mdraw) / 2), my, avail);
+      drawCenter(msg, viewW / 2, my, msgSize, msgColor, false, avail);
 
       if (subMsg) {
-        var subSize = 19;
-        ctx.font = subSize + 'px sans-serif';
-        ctx.fillStyle = '#9a9a9a';
-        var sw = textWidth(subMsg, subSize);
-        if (sw > avail) {
-          subSize = Math.max(11, Math.floor(subSize * avail / sw));
-          ctx.font = subSize + 'px sans-serif';
-          sw = textWidth(subMsg, subSize);
-        }
-        var sdraw = Math.min(sw, avail);
-        ctx.fillText(subMsg, Math.max(20, (viewW - sdraw) / 2), my + 38, avail);
+        drawCenter(subMsg, viewW / 2, my + 38, 19, '#9a9a9a', false, avail);
       }
       return;
     }
@@ -287,13 +300,11 @@
       ctx.lineWidth = row.self ? 2 : 1;
       ctx.stroke();
 
-      /* 名次徽章 */
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
+      /* 名次:原来是 textAlign='center' + x=44。真机上对齐不生效,
+       * 文字从 44 往右画,位置就偏了。改成手动算左起点 = 44 - 半宽。 */
       var rankColor = i === 0 ? '#f5a623' : (i === 1 ? '#9aa5b1' : (i === 2 ? '#cd7f32' : '#9a9a9a'));
-      ctx.font = 'bold 26px sans-serif';
-      ctx.fillStyle = rankColor;
-      ctx.fillText(String(i + 1), 44, ry + rowH / 2);
+      var rankTxt = String(i + 1);
+      drawLeft(rankTxt, Math.max(20, 44 - textWidth(rankTxt, 26) / 2), ry + rowH / 2, 26, rankColor, true);
 
       /* 头像 */
       var ax = 96, ay = ry + rowH / 2, ar = 24;
@@ -310,22 +321,20 @@
       }
       ctx.restore();
 
-      /* 昵称 */
-      ctx.textAlign = 'left';
-      ctx.font = '22px sans-serif';
-      ctx.fillStyle = '#3a3a3a';
+      /* 昵称:左对齐,留出右侧分数列的空间(分数列占 viewW-32 往左约 110px) */
       var nick = row.nick.length > 9 ? row.nick.slice(0, 9) + '…' : row.nick;
-      ctx.fillText(nick, 136, ry + rowH / 2);
+      var nickMaxW = Math.max(60, viewW - 32 - 130 - 136);
+      drawLeft(nick, 136, ry + rowH / 2, 22, '#3a3a3a', false, nickMaxW);
 
-      /* 分数:0 分显示成「—」,避免一堆 0 分并列看不出差距 */
+      /* 分数:0 分显示成「—」,避免一堆 0 分并列看不出差距。
+       * 原来是 textAlign='right' + x=viewW-32 —— 真机对齐不生效,
+       * 文字从 568 往右画,整列跑到画布外,所以玩家看到"分数列消失"。
+       * drawRight 自己算左起点,不依赖对齐状态。 */
       var meta = tabMeta();
-      ctx.textAlign = 'right';
-      ctx.font = 'bold 26px sans-serif';
-      ctx.fillStyle = '#e8553f';
       var txt = row.score > 0
         ? ((meta.plus ? '+' : '') + row.score + meta.unit)
         : '—';
-      ctx.fillText(txt, viewW - 32, ry + rowH / 2);
+      drawRight(txt, viewW - 32, ry + rowH / 2, 26, '#e8553f', true);
     }
 
     /* 好友数据没拉到、但至少画出了自己那一行:在底部压一条提示条。
@@ -337,21 +346,27 @@
       ctx.fillStyle = 'rgba(192,80,63,0.92)';
       ctx.fillRect(0, by, viewW, bh);
       var note = '好友数据加载失败: ' + (failText || '未知错误');
-      ctx.font = '17px sans-serif';
-      ctx.fillStyle = '#fff';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      var nw = textWidth(note, 17);
-      if (nw > viewW - 24) {
-        var ns = (viewW - 24) / nw;
-        ctx.font = Math.max(10, Math.floor(17 * ns)) + 'px sans-serif';
-        nw = textWidth(note, Math.max(10, Math.floor(17 * ns)));
-      }
-      ctx.fillText(note, Math.max(12, (viewW - nw) / 2), by + bh / 2);
+      drawCenter(note, viewW / 2, by + bh / 2, 17, '#fff', false, viewW - 24);
     }
   }
 
-  function fetchFriends() {
+  /* 拉取节流。
+   *
+   * 真机日志里出现过 `meet frequency limit, please slow down` —— 微信对这个
+   * 接口有频率限制。之前每次 showRank 都无条件拉一次,而主域在"打开排行榜"
+   * 和"切换 tab"时都会发 showRank,反复切 tab 就很容易撞上限流,表现为
+   * 榜单变成"加载失败"。
+   *
+   * 现在:
+   *   - 5 秒内不重复请求(切 tab、反复开关都用缓存)
+   *   - 失败后 8 秒内不再重试(避免限流时越试越糟)
+   *   - 显式 refresh 可绕过(留给"下拉刷新"这类用户主动操作) */
+  var FETCH_MIN_GAP = 5000;
+  var FETCH_FAIL_GAP = 8000;
+  var lastFetchAt = 0;
+  var lastFetchFailed = false;
+
+  function fetchFriends(force) {
     if (!wx.getFriendCloudStorage) {
       loading = false;
       failed = true;
@@ -359,6 +374,17 @@
       draw();
       return;
     }
+    var now = Date.now();
+    if (!force && lastFetchAt > 0) {
+      var gap = lastFetchFailed ? FETCH_FAIL_GAP : FETCH_MIN_GAP;
+      if (now - lastFetchAt < gap) {
+        /* 还在冷却期:直接用手里的数据重画,不发请求 */
+        loading = false;
+        if (visible) draw();
+        return;
+      }
+    }
+    lastFetchAt = now;
     loading = true;
     failed = false;
     failText = '';
@@ -370,6 +396,7 @@
         loading = false;
         failed = false;
         failText = '';
+        lastFetchFailed = false;
         if (visible) draw();
       },
       fail: function (err) {
@@ -380,6 +407,7 @@
          * errMsg 要原样显示 —— "getFriendCloudStorage:fail auth deny"
          * 和 "fail -1" 指向完全不同的原因,看不到就没法修。 */
         failed = true;
+        lastFetchFailed = true;
         failText = (err && err.errMsg) ? String(err.errMsg) : '未知错误';
         if (visible) draw();
       }
@@ -396,9 +424,14 @@
       /* 主域传来的自己的成绩,失败态兜底用 */
       selfScore = msg.self || null;
       scrollY = 0;
-      /* 每次打开都重新拉一次:玩家可能在别的设备上刚打完,
-       * 缓存旧数据会让"我刚打的成绩怎么没上榜"变成常见的困惑。 */
-      fetchFriends();
+      /* 只有"真正打开榜单"才重新拉。切 tab(msg.tabOnly)只重画,不发请求 ——
+       * 否则来回点三个 tab 就能把接口打到限流(真机报过 meet frequency limit)。
+       * fetchFriends 内部还有 5 秒节流兜底。 */
+      if (msg.tabOnly && rawFriends.length) {
+        if (visible) draw();
+      } else {
+        fetchFriends();
+      }
     } else if (msg.type === 'resize') {
       /* 主域按屏幕算出的贴图区域尺寸变了。
        * 必须跟着改画布尺寸,否则 drawImage 会把内容拉伸变形 ——
