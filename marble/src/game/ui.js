@@ -62,6 +62,30 @@
     return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')';
   }
 
+  /* 半透明白:版本号画在深色机台上用 */
+  var SUB_ON_DARK = 'rgba(255,255,255,0.45)';
+
+  /* 版本号角标。
+   *
+   * 为什么必须有:之前修排行榜,改了好几轮"确实修好了"的代码,但玩家看到的
+   * 还是老样子 —— 因为没有任何办法确认手机上跑的到底是哪个包。一旦版本号
+   * 可见,"这是新版还是旧版"就从"猜"变成"看一眼"。
+   *
+   * CFG.VERSION 在构建时被 tools/build-minigames.js 重写为上传版本,
+   * 所以真机上显示的一定是那个包自己的版本。 */
+  function versionTag(ctx, cx, y, color) {
+    var v = MG.config.VERSION || 'dev';
+    var b = MG.config.BUILD_AT || '';
+    var txt = b ? ('v' + v + ' · ' + b) : ('v' + v);
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '18px sans-serif';
+    ctx.fillStyle = color || 'rgba(0,0,0,0.3)';
+    ctx.fillText(txt, cx, y);
+    ctx.restore();
+  }
+
   /* 预渲染径向辉光贴图(替代移动端极慢的逐帧 ctx.shadowBlur) */
   function drawGlow(ctx, x, y, rx, ry, hexColor, alpha, platform) {
     if (alpha <= 0.01) return;
@@ -683,6 +707,10 @@
     var ft = '玩具球 ' + game.prizeBallsTotal + '    礼品卡 ' + game.giftCardsTotal + '    最大单次 +' + U.fmt(game.bestWin);
     ctx.fillText(ft, W / 2, bottom - 166);
 
+    /* 版本号:一行小字,所有界面都能看到。
+     * 没有它的时候,"我跑的是不是新版"只能靠对比截图猜 —— 猜错过好几次。 */
+    versionTag(ctx, W / 2, bottom - 188, SUB_ON_DARK);
+
     /* ---- 审核要求:健康游戏忠告 + 适龄提示(官方 CADPA 标识) ---- */
     font(ctx, 13);
     ctx.fillStyle = 'rgba(255,255,255,0.92)';
@@ -952,13 +980,28 @@
         });
       }
       /* 加载中 / 失败 / 空态都由开放数据域自己画在共享画布上 ——
-       * 它才知道 getFriendCloudStorage 到底成没成功。主域只负责把画布贴上来。 */
+       * 它才知道 getFriendCloudStorage 到底成没成功。主域只负责把画布贴上来。
+       *
+       * 这里用 9 参数 drawImage,只采样「我们声明的 boxW×boxH 区域」,
+       * 而不是把整张画布拉伸过去。原因:
+       *   真机上开放数据域把共享画布 resize 到 600×520 不一定生效,
+       *   画布可能停在 600×875。若用 5 参数 drawImage(sc, bx,by,boxW,boxH),
+       *   整张 875 高的画布会被压进 520 —— 纵向压缩 0.594,就是"字被压扁"。
+       *   9 参数只取左上角 600×520 那块,画布再大也不影响比例。
+       *
+       * 取 min 是必须的:万一画布比声明区域还小,采样范围不能超出画布,
+       * 否则会采到空白。 */
       var sc = game.platform.getSharedCanvas();
       if (sc && sc.width > 0 && sc.height > 0) {
+        var sw = Math.min(sc.width, Math.round(boxW));
+        var sh = Math.min(sc.height, Math.round(boxH));
         ctx.save();
         rr(ctx, bx, by, boxW, boxH, 18);
         ctx.clip();
-        ctx.drawImage(sc, bx, by, boxW, boxH);
+        /* 9 参数:从画布左上角取 sw×sh,贴到盒子左上角的同比例区域。
+         * 画布和声明尺寸一致时(正常情况)这等价于整张贴图;
+         * 画布更大时(真机 resize 未生效)只取左上角,不会被压缩。 */
+        ctx.drawImage(sc, 0, 0, sw, sh, bx, by, boxW, boxH);
         ctx.restore();
       } else {
         font(ctx, 22, false);
@@ -975,6 +1018,24 @@
       } else {
         ctx.fillText('我的纪录: 最大单次 +' + U.fmt(game.bestWin) + '   ·   累计玩具球 ×' + game.prizeBallsTotal, W / 2, cy + ch - 122);
       }
+
+      /* 版本号 + 共享画布真实尺寸,画在卡片右上角。
+       *
+       * 尺寸这一项是给排查用的:排行榜"压扁"的根因就是共享画布尺寸和这个
+       * 贴图框不一致,被 drawImage 拉伸。把画布尺寸印在界面上,以后一张截图
+       * 就能判断画布有没有被正确 resize,不用再靠行距反推。
+       *
+       * 放右上角而不是底部:底部「我的纪录」和「返回」按钮之间只剩 36px,
+       * 塞不下第三行。 */
+      var scTag = game.platform.getSharedCanvas();
+      var cvTxt = (scTag && scTag.width > 0) ? ((scTag.width | 0) + '×' + (scTag.height | 0)) : '未就绪';
+      ctx.save();
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.font = '16px sans-serif';
+      ctx.fillStyle = 'rgba(0,0,0,0.26)';
+      ctx.fillText('v' + (MG.config.VERSION || 'dev') + ' 画布' + cvTxt, cx + cw - 26, cy + 34);
+      ctx.restore();
     } else {
       game._rankBox = null;
       font(ctx, 19, false);

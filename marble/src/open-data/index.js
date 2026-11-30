@@ -163,28 +163,29 @@
 
   function draw() {
     if (!ctx) return;
-    /* 画布尺寸由 viewW/viewH 决定,不能反过来读画布。
+    /* ===== 尺寸:只负责"尽量把画布设成目标大小",不负责纠偏 =====
      *
-     * 这里踩过一个坑:上一版写成 `LH = sharedCanvas.height`,想"以画布为准"
-     * 防止尺寸不同步。但共享画布的初始高度往往不是我们想要的值(实测
-     * 会残留一个更高的尺寸),于是一屏塞进 9 行、每行 84px,总高约 846;
-     * 主域再用 drawImage 把这个 846 高的画布压进 520 高的画框 ——
-     * 纵向压缩 1.63 倍,玩家看到的就是"字被压扁"。
+     * 玩家真机截图反推出来的现场:贴图框 600×520,共享画布却是 600×875,
+     * 内容按 875 排版后被 drawImage 压了 0.594 倍 —— 行距 94 变 55.8。
      *
-     * 正确方向:viewW/viewH 来自主域(showRank / resize 消息),画布跟着它走;
-     * 只有从没收到过消息(初始 0)时才退回画布自身尺寸。 */
-    var LW = viewW > 0 ? viewW : (sharedCanvas.width | 0);
-    var LH = viewH > 0 ? viewH : (sharedCanvas.height | 0);
-    if (LW <= 0) LW = 600;
-    if (LH <= 0) LH = 520;
-    viewW = LW;
-    viewH = LH;
+     * 这里先照常把画布设成目标尺寸。但真机上这个 resize 不一定生效,
+     * 所以**不能再指望它**:纠偏的责任在主域 —— 它用 9 参数 drawImage
+     * 只采样「我们声明的这块区域」,画布比它大也不会被拉伸。
+     *
+     * 也就是说:只要有声明尺寸大于画布,这里画的左上角 TW×TH 区域
+     * 就一定会被原比例贴上去。布局一律按 TW×TH 算,不按画布尺寸算。 */
+    var TW = viewW > 0 ? viewW : 600;      /* 目标 = 主域贴图框 */
+    var TH = viewH > 0 ? viewH : 520;
+    viewW = TW;
+    viewH = TH;
 
-    if (sharedCanvas.width !== LW || sharedCanvas.height !== LH) {
-      sharedCanvas.width = LW;
-      sharedCanvas.height = LH;
+    if (sharedCanvas.width !== TW || sharedCanvas.height !== TH) {
+      sharedCanvas.width = TW;
+      sharedCanvas.height = TH;
     }
-    ctx.clearRect(0, 0, viewW, viewH);
+    /* resize 生效后画布就是 TW×TH;没生效则画布更大,主域会裁剪采样。
+     * 两种情况都按 TW×TH 的坐标系绘制即可。 */
+    ctx.clearRect(0, 0, TW, TH);
 
     var list = [];
     var i;
