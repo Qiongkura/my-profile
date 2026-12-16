@@ -1013,7 +1013,8 @@
       ctx.fillStyle = BODY;
       if (game.rankTab === 'daily_best') {
         /* 今日榜按"当天某一局的总赢取"排,不写清楚会被当成单次最高来比 */
-        var dbTxt = game.dailyBest > 0 ? ('今日最好 +' + U.fmt(game.dailyBest) + ' 颗') : '今日还没打';
+        var isTodayBest = game.dailyBestKey === U.todayKey() && game.dailyBest > 0;
+        var dbTxt = isTodayBest ? ('今日最好 +' + U.fmt(game.dailyBest) + ' 颗') : '今日还没打';
         ctx.fillText('我的纪录: ' + dbTxt + '   ·   每日 20 发比手气', W / 2, cy + ch - 122);
       } else {
         ctx.fillText('我的纪录: 最大单次 +' + U.fmt(game.bestWin) + '   ·   累计玩具球 ×' + game.prizeBallsTotal, W / 2, cy + ch - 122);
@@ -1202,7 +1203,15 @@
     ctx.textBaseline = 'middle';
     font(ctx, 38);
     ctx.fillStyle = INK;
-    ctx.fillText(isDaily ? '今日挑战结束' : '弹珠用完啦', W / 2, cy + 68);
+    /* 每日局在开局时锁定日期;跨零点结束时标题也必须使用挑战日期,
+     * 不能一边写"今日挑战结束"一边显示昨天日期。 */
+    var resultDay = isDaily
+      ? (game.dailyKey || game.dailyBestKey || U.todayKey())
+      : '';
+    var resultTitle = isDaily
+      ? (resultDay === U.todayKey() ? '今日挑战结束' : resultDay + ' 挑战结束')
+      : '弹珠用完啦';
+    ctx.fillText(resultTitle, W / 2, cy + 68);
 
     font(ctx, 24, false);
     ctx.fillStyle = SUB;
@@ -1216,7 +1225,11 @@
       ctx.fillText('共赢 +' + U.fmt(game.runEarned), W / 2, cy + 190);
       font(ctx, 24, false);
       ctx.fillStyle = SUB;
-      var bestLine = '今日最好 +' + U.fmt(game.dailyBest);
+      /* 每日局在开局时锁定日期。跨零点结束时应展示那场挑战的日期,
+       * 不能把昨天的成绩改称"今日最好"。 */
+      var resultBest = game.dailyBestKey === resultDay ? game.dailyBest : 0;
+      var bestLine = (resultDay === U.todayKey() ? '今日最好 +' : resultDay + ' 最好 +')
+        + U.fmt(resultBest);
       ctx.fillText(bestLine, W / 2, cy + 240);
       if (game.dailyNewRecord) {
         var nbw = 104, nbh = 38;

@@ -463,7 +463,7 @@
     }
 
     /* 演示模式标识:右上角常驻小标签,提示本局不计入存档与排行 */
-    if (game.demoMode) {
+    if (game.runIsDemo) {
       ctx.save();
       ui.rr(ctx, W - 172, game.iconRowY - 15, 140, 30, 15);
       ctx.fillStyle = 'rgba(60,160,96,0.92)';

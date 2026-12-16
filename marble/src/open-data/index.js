@@ -23,6 +23,10 @@
   var failed = false;          /* 拉取报错:要和"确实没数据"区分开 */
   var failText = '';           /* 微信返回的 errMsg/错误码,直接显示出来便于排查 */
   var selfScore = null;        /* 主域传来的自己的成绩,好友数据拿不到时兜底显示 */
+  var rowsCache = [];          /* 当前 tab 已解析并排序的行,滚动/缩放不重复计算 */
+  var rowsDirty = true;
+  var rowsDay = '';            /* 行缓存所属的本机日期;跨零点必须自动失效 */
+  var avatarDrawPending = false;
 
   /* 三个榜单的元信息:单位、是否加正号、空态文案 */
   var TABS = {
@@ -70,13 +74,249 @@
     return 0;
   }
 
+  /* ================= 自己成绩的 read-max-write 协调器 =================
+   * 主域只发完整快照,这里独占云 API。任意时刻最多一个读或写在途;
+   * 在途期间收到新快照只记 dirty,结束后跟随一轮,绝不并发覆盖。 */
+  var syncState = {
+    desired: null,
+    revision: 0,
+    dirty: false,
+    running: false,
+    cycle: null,
+    retries: 0,
+    retryTimer: null,
+    retryRevision: -1,
+    confirmed: { best_win: 0, total_prizes: 0, daily_best: 0 },
+    confirmedDailyKey: ''
+  };
+  var SYNC_MAX_RETRIES = 3;
+  var SYNC_RETRY_BASE = 500;
+
+  function hasOwn(obj, key) {
+    return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+  }
+
+  function cloudScore(value) {
+    var n = Number(value);
+    if (!isFinite(n) || n <= 0) return 0;
+    return Math.floor(n);
+  }
+
+  function decodeDaily(raw) {
+    var s = String(raw == null ? '' : raw);
+    var bar = s.indexOf('|');
+    if (bar < 0) return { stamp: '', score: 0 };
+    return { stamp: s.slice(0, bar), score: cloudScore(s.slice(bar + 1)) };
+  }
+
+  function rollConfirmedDaily() {
+    var today = todayKey();
+    if (syncState.confirmedDailyKey !== today) {
+      syncState.confirmedDailyKey = today;
+      syncState.confirmed.daily_best = 0;
+    }
+    return today;
+  }
+
+  function normalizeSnapshot(self, dailyKey, hasDailyKey) {
+    if (!self || typeof self !== 'object') return null;
+    var daily = cloudScore(self.daily_best);
+    var stamp = hasDailyKey ? String(dailyKey == null ? '' : dailyKey) : '';
+    /* 老调用方没传日期时,只有这条消息明确带来的正每日分才可补今天;
+     * 绝不能拿缓存 self 或 0 分创造一条新的当日云记录。 */
+    if (!hasDailyKey && daily > 0 && hasOwn(self, 'daily_best')) stamp = todayKey();
+    if (stamp !== todayKey()) {
+      stamp = '';
+      daily = 0;                         /* 过期每日分不属于今天,忽略 */
+    }
+    return {
+      best_win: cloudScore(self.best_win),
+      total_prizes: cloudScore(self.total_prizes),
+      daily_best: daily,
+      daily_key: stamp
+    };
+  }
+
+  function mergeRemote(kvList) {
+    var today = rollConfirmedDaily();
+    var c = syncState.confirmed;
+    c.best_win = Math.max(c.best_win, parseScore(kvList, 'best_win'));
+    c.total_prizes = Math.max(c.total_prizes, parseScore(kvList, 'total_prizes'));
+    for (var i = 0; kvList && i < kvList.length; i++) {
+      if (kvList[i].key !== 'daily_best') continue;
+      var daily = decodeDaily(kvList[i].value);
+      if (daily.stamp === today) c.daily_best = Math.max(c.daily_best, daily.score);
+      break;
+    }
+  }
+
+  function buildWriteList(snapshot) {
+    var list = [];
+    var c = syncState.confirmed;
+    if (snapshot.best_win > c.best_win) {
+      list.push({ key: 'best_win', value: String(snapshot.best_win) });
+    }
+    if (snapshot.total_prizes > c.total_prizes) {
+      list.push({ key: 'total_prizes', value: String(snapshot.total_prizes) });
+    }
+    /* 每日分永远不写 0;日期必须既是成绩来源日,也仍是今天。 */
+    if (snapshot.daily_best > 0 && snapshot.daily_key === rollConfirmedDaily()
+      && snapshot.daily_best > c.daily_best) {
+      list.push({ key: 'daily_best', value: snapshot.daily_key + '|' + snapshot.daily_best });
+    }
+    return list;
+  }
+
+  function confirmWrite(list) {
+    var today = rollConfirmedDaily();
+    var c = syncState.confirmed;
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      if (item.key === 'daily_best') {
+        var daily = decodeDaily(item.value);
+        if (daily.stamp === today) c.daily_best = Math.max(c.daily_best, daily.score);
+      } else if (item.key === 'best_win' || item.key === 'total_prizes') {
+        c[item.key] = Math.max(c[item.key], cloudScore(item.value));
+      }
+    }
+  }
+
+  function scheduleSyncRetry() {
+    if (syncState.retries >= SYNC_MAX_RETRIES || typeof setTimeout !== 'function') return;
+    var revision = syncState.revision;
+    var delay = SYNC_RETRY_BASE * Math.pow(2, syncState.retries);
+    syncState.retries++;
+    syncState.retryRevision = revision;
+    syncState.retryTimer = setTimeout(function () {
+      /* 即使环境没有 clearTimeout,版本号也能挡住旧 12 的延时重试,
+       * 在新 30 已到达后不会再把旧 payload 写回去。 */
+      if (syncState.revision !== revision || syncState.retryRevision !== revision) return;
+      syncState.retryTimer = null;
+      if (syncState.running) return;
+      syncState.dirty = true;
+      pumpScoreSync();
+    }, delay);
+  }
+
+  function completeSyncCycle(cycle, ok) {
+    if (syncState.cycle !== cycle) return;
+    syncState.cycle = null;
+    syncState.running = false;
+    if (syncState.dirty) {
+      /* 新快照优先于旧快照的失败重试;新一轮仍会重新读云端。 */
+      syncState.retries = 0;
+      pumpScoreSync();
+      return;
+    }
+    if (ok) syncState.retries = 0;
+    else scheduleSyncRetry();
+  }
+
+  function readForSync(cycle) {
+    function readFailed() {
+      if (syncState.cycle !== cycle || cycle.phase !== 'read') return;
+      cycle.phase = 'done';
+      completeSyncCycle(cycle, false);     /* 读失败:此处从不进入写 */
+    }
+    function readSucceeded(res) {
+      if (syncState.cycle !== cycle || cycle.phase !== 'read') return;
+      cycle.phase = 'read-done';
+      mergeRemote((res && res.KVDataList) || []);
+      if (cycle.revision !== syncState.revision) {
+        completeSyncCycle(cycle, true);    /* 过期读结果只更新基准,不写旧快照 */
+        return;
+      }
+      var list = buildWriteList(cycle.snapshot);
+      if (!list.length) {
+        completeSyncCycle(cycle, true);
+        return;
+      }
+      cycle.phase = 'write';
+      cycle.list = list;
+      function writeFailed() {
+        if (syncState.cycle !== cycle || cycle.phase !== 'write') return;
+        cycle.phase = 'done';
+        completeSyncCycle(cycle, false);   /* confirmed 保持读取时的值 */
+      }
+      function writeSucceeded() {
+        if (syncState.cycle !== cycle || cycle.phase !== 'write') return;
+        cycle.phase = 'done';
+        confirmWrite(list);                /* 只有成功回调才推进 confirmed */
+        completeSyncCycle(cycle, true);
+      }
+      try {
+        wx.setUserCloudStorage({
+          KVDataList: list,
+          success: writeSucceeded,
+          fail: writeFailed
+        });
+      } catch (e) { writeFailed(); }
+    }
+    try {
+      wx.getUserCloudStorage({
+        keyList: ['best_win', 'total_prizes', 'daily_best'],
+        success: readSucceeded,
+        fail: readFailed
+      });
+    } catch (e) { readFailed(); }
+  }
+
+  function pumpScoreSync() {
+    if (syncState.running || !syncState.dirty || !syncState.desired) return;
+    if (typeof wx.getUserCloudStorage !== 'function' || typeof wx.setUserCloudStorage !== 'function') {
+      syncState.dirty = false;             /* 老 mock/基础库缺 API:安静 no-op */
+      return;
+    }
+    var cycle = {
+      revision: syncState.revision,
+      snapshot: syncState.desired,
+      phase: 'read',
+      list: null
+    };
+    syncState.dirty = false;
+    syncState.running = true;
+    syncState.cycle = cycle;
+    readForSync(cycle);
+  }
+
+  function queueScoreSync(self, dailyKey, hasDailyKey) {
+    if (typeof wx.getUserCloudStorage !== 'function' || typeof wx.setUserCloudStorage !== 'function') return;
+    var snapshot = normalizeSnapshot(self, dailyKey, hasDailyKey);
+    if (!snapshot) return;
+    rollConfirmedDaily();
+    if (syncState.retryTimer != null && typeof clearTimeout === 'function') {
+      clearTimeout(syncState.retryTimer);
+    }
+    syncState.retryTimer = null;
+    syncState.retryRevision = -1;
+    syncState.retries = 0;
+    syncState.desired = snapshot;
+    syncState.revision++;
+    syncState.dirty = true;
+    pumpScoreSync();
+  }
+
+  function scheduleAvatarDraw() {
+    if (!visible || avatarDrawPending) return;
+    avatarDrawPending = true;
+    if (typeof setTimeout !== 'function') {
+      avatarDrawPending = false;
+      draw();
+      return;
+    }
+    setTimeout(function () {
+      avatarDrawPending = false;
+      if (visible) draw();                 /* 同一批 onload 只补这一帧 */
+    }, 0);
+  }
+
   function loadAvatar(url) {
-    if (!url || avatarCache[url]) return;
+    if (!url || avatarCache[url] || !wx.createImage) return;
     var img = wx.createImage();
     avatarCache[url] = { img: img, ready: false };
     img.onload = function () {
       avatarCache[url].ready = true;
-      if (visible) draw();
+      scheduleAvatarDraw();
     };
     img.onerror = function () {
       avatarCache[url].ready = false;
@@ -165,6 +405,63 @@
     return drawLeft(text, x, y, size, color, bold, rightX - x);
   }
 
+  function getRows() {
+    var todayNow = todayKey();
+    if (!rowsDirty && rowsDay === todayNow) return rowsCache;
+    var list = [];
+    var i;
+    for (i = 0; i < rawFriends.length; i++) {
+      var u = rawFriends[i];
+      var sc = parseScore(u.KVDataList, activeTab);
+      list.push({
+        nick: u.nickname || '弹珠玩家',
+        avatar: u.avatarUrl || '',
+        score: sc,
+        /* 微信返回里 isSelf 用于标记自己那一行 */
+        self: !!u.isSelf,
+        openid: u.openid || ''
+      });
+    }
+    /* 拉不到好友时,主域快照仍保证"我"不会从所有 tab 消失。
+     * 若好友返回里已有 isSelf 行,主域的本地权威值要覆盖它 ——
+     * 微信返回的自己的分数可能滞后,不能让旧缓存压过刚上传的快照。 */
+    if (selfScore) {
+      var mySc = selfScore[activeTab];
+      if (mySc == null) mySc = 0;
+      if (typeof mySc === 'string') mySc = parseDaily(mySc);
+      /* 每日榜的旧快照跨零点后失效;行缓存跨天重建时也不能复用它。 */
+      if (activeTab === 'daily_best' && selfScore.daily_key !== todayNow) mySc = 0;
+      mySc = mySc | 0;
+      if (mySc > 0) {
+        var selfIdx = -1;
+        for (i = 0; i < list.length; i++) {
+          if (list[i].self) { selfIdx = i; break; }
+        }
+        if (selfIdx >= 0) {
+          if (mySc > list[selfIdx].score) list[selfIdx].score = mySc;
+        } else {
+          list.push({
+            nick: '我',
+            avatar: '',
+            score: mySc,
+            self: true,
+            openid: ''
+          });
+        }
+      }
+    }
+
+    /* 分数相同按昵称排,保证名次稳定。 */
+    list.sort(function (a, b) {
+      if (b.score !== a.score) return b.score - a.score;
+      return String(a.nick) < String(b.nick) ? -1 : 1;
+    });
+    rowsCache = list;
+    rowsDirty = false;
+    rowsDay = todayNow;
+    return rowsCache;
+  }
+
   function draw() {
     if (!ctx) return;
     /* ===== 尺寸:画布改不动,就按它的比例缩放排版 =====
@@ -218,53 +515,8 @@
       ctx.clearRect(0, 0, AW, AH);
     }
 
-    var list = [];
+    var list = getRows();
     var i;
-    for (i = 0; i < rawFriends.length; i++) {
-      var u = rawFriends[i];
-      var sc = parseScore(u.KVDataList, activeTab);
-      list.push({
-        nick: u.nickname || '弹珠玩家',
-        avatar: u.avatarUrl || '',
-        score: sc,
-        /* 微信返回里 isSelf 用于标记自己那一行 */
-        self: !!u.isSelf,
-        openid: u.openid || ''
-      });
-      if (u.avatarUrl) loadAvatar(u.avatarUrl);
-    }
-    /* 好友数据拉不到,但主域给了自己的成绩:至少画出"我"这一行。
-     * 比一片空白好得多,而且能顺带证明"上报链路本身是通的"——
-     * 如果这里显示的是自己刚打出的分,那问题一定在拉取(授权),
-     * 不在上报。 */
-    if (selfScore) {
-      var mySc = selfScore[activeTab];
-      if (mySc == null) mySc = 0;
-      if (typeof mySc === 'string') mySc = parseDaily(mySc);
-      /* 只在分数 > 0 时才加"我"这一行:0 分加进来只是一条「—」,
-       * 还不如老实显示"加载失败" */
-      if (mySc > 0) {
-        var hasSelf = false;
-        for (i = 0; i < list.length; i++) {
-          if (list[i].self) { hasSelf = true; break; }
-        }
-        if (!hasSelf) {
-          list.push({
-            nick: '我',
-            avatar: '',
-            score: mySc | 0,
-            self: true,
-            openid: ''
-          });
-        }
-      }
-    }
-
-    /* 分数相同按昵称排,保证名次稳定(否则每次拉取顺序都变,用户会觉得在跳) */
-    list.sort(function (a, b) {
-      if (b.score !== a.score) return b.score - a.score;
-      return String(a.nick) < String(b.nick) ? -1 : 1;
-    });
 
     /* 全是 0 分等于这个榜还没有任何成绩(今日榜尤其常见:好友今天都没打)。
      * 这时画一整列「—」会让人以为加载失败了,直接给空态文案。
@@ -340,6 +592,7 @@
 
       /* 头像 */
       var ax = 96, ay = ry + rowH / 2, ar = 24;
+      if (row.avatar) loadAvatar(row.avatar);   /* 屏幕外的行不发起头像加载 */
       var av = row.avatar ? avatarCache[row.avatar] : null;
       ctx.save();
       ctx.beginPath();
@@ -397,6 +650,7 @@
   var FETCH_FAIL_GAP = 8000;
   var lastFetchAt = 0;
   var lastFetchFailed = false;
+  var friendFetching = false;  /* 好友请求在途时不再并发第二发,避免回包乱序 */
 
   function fetchFriends(force) {
     if (!wx.getFriendCloudStorage) {
@@ -404,6 +658,11 @@
       failed = true;
       failText = '当前环境不支持 getFriendCloudStorage';
       draw();
+      return;
+    }
+    if (friendFetching) {
+      /* 慢请求尚未回来,重复打开只保留现有 loading 态/旧数据。 */
+      if (visible) draw();
       return;
     }
     var now = Date.now();
@@ -417,53 +676,79 @@
       }
     }
     lastFetchAt = now;
+    friendFetching = true;
     loading = true;
     failed = false;
     failText = '';
     draw();
-    wx.getFriendCloudStorage({
-      keyList: ['best_win', 'total_prizes', 'daily_best'],
-      success: function (res) {
-        rawFriends = (res && res.data) || [];
-        loading = false;
-        failed = false;
-        failText = '';
-        lastFetchFailed = false;
-        if (visible) draw();
-      },
-      fail: function (err) {
-        rawFriends = [];
-        loading = false;
-        /* 这里不吞掉错误:调不通(含未授权)要让玩家看到"加载失败",
-         * 而不是一句"暂无好友成绩"让他以为真没人玩。
-         * errMsg 要原样显示 —— "getFriendCloudStorage:fail auth deny"
-         * 和 "fail -1" 指向完全不同的原因,看不到就没法修。 */
-        failed = true;
-        lastFetchFailed = true;
-        failText = (err && err.errMsg) ? String(err.errMsg) : '未知错误';
-        if (visible) draw();
-      }
-    });
+    function onFriendsOk(res) {
+      if (!friendFetching) return;
+      friendFetching = false;
+      rawFriends = (res && res.data) || [];
+      rowsDirty = true;
+      loading = false;
+      failed = false;
+      failText = '';
+      lastFetchFailed = false;
+      if (visible) draw();
+    }
+    function onFriendsFail(err) {
+      if (!friendFetching) return;
+      friendFetching = false;
+      /* 保留上一次成功的好友数据;失败只改变错误态,不能清空行缓存。 */
+      loading = false;
+      /* 这里不吞掉错误:调不通(含未授权)要让玩家看到"加载失败",
+       * 而不是一句"暂无好友成绩"让他以为真没人玩。
+       * errMsg 要原样显示 —— "getFriendCloudStorage:fail auth deny"
+       * 和 "fail -1" 指向完全不同的原因,看不到就没法修。 */
+      failed = true;
+      lastFetchFailed = true;
+      failText = (err && err.errMsg) ? String(err.errMsg)
+        : ((err && err.message) ? String(err.message) : '未知错误');
+      if (visible) draw();
+    }
+    try {
+      wx.getFriendCloudStorage({
+        keyList: ['best_win', 'total_prizes', 'daily_best'],
+        success: onFriendsOk,
+        fail: onFriendsFail
+      });
+    } catch (e) {
+      onFriendsFail(e || { errMsg: 'getFriendCloudStorage threw' });
+    }
   }
 
   wx.onMessage(function (msg) {
     if (!msg || !msg.type) return;
     if (msg.type === 'showRank') {
       visible = true;
-      activeTab = TABS[msg.tab] ? msg.tab : 'best_win';
+      var nextTab = TABS[msg.tab] ? msg.tab : 'best_win';
+      if (nextTab !== activeTab) {
+        activeTab = nextTab;
+        rowsDirty = true;
+      }
       if (msg.w > 0) viewW = msg.w | 0;
       if (msg.h > 0) viewH = msg.h | 0;
-      /* 主域传来的自己的成绩,失败态兜底用 */
-      selfScore = msg.self || null;
-      scrollY = 0;
-      /* 只有"真正打开榜单"才重新拉。切 tab(msg.tabOnly)只重画,不发请求 ——
-       * 否则来回点三个 tab 就能把接口打到限流(真机报过 meet frequency limit)。
-       * fetchFriends 内部还有 5 秒节流兜底。 */
-      if (msg.tabOnly && rawFriends.length) {
-        if (visible) draw();
-      } else {
-        fetchFriends();
+      /* 消息没带 self 时保留旧兜底;带了才更新并顺手重试云同步。
+       * 显示值同样先做日期/数值归一化,过期每日成绩不能伪装成今天。 */
+      if (hasOwn(msg, 'self')) {
+        selfScore = normalizeSnapshot(msg.self, msg.daily_key, hasOwn(msg, 'daily_key')) || null;
+        rowsDirty = true;
+        queueScoreSync(msg.self, msg.daily_key, hasOwn(msg, 'daily_key'));
       }
+      scrollY = 0;
+      /* tabOnly 无论好友为空、失败或正在加载都只重画,绝不补发好友请求。 */
+      if (msg.tabOnly) draw();
+      else fetchFriends();
+    } else if (msg.type === 'syncScore') {
+      /* 与榜单是否可见、好友请求是否成功完全解耦;同步成绩到达时若榜单
+       * 正开着,自己那行也要立即刷新,不能等好友列表重新拉取。 */
+      if (hasOwn(msg, 'self')) {
+        selfScore = normalizeSnapshot(msg.self, msg.daily_key, hasOwn(msg, 'daily_key')) || null;
+        rowsDirty = true;
+        if (visible) draw();
+      }
+      queueScoreSync(msg.self, msg.daily_key, hasOwn(msg, 'daily_key'));
     } else if (msg.type === 'resize') {
       /* 主域按屏幕算出的贴图区域尺寸变了。
        * 必须跟着改画布尺寸,否则 drawImage 会把内容拉伸变形 ——
@@ -471,10 +756,12 @@
        * 这里顺手把滚动位置夹回合法范围,避免缩高后停在越界位置。 */
       if (msg.w > 0) viewW = msg.w | 0;
       if (msg.h > 0) viewH = msg.h | 0;
-      if (sharedCanvas.width !== viewW || sharedCanvas.height !== viewH) {
-        sharedCanvas.width = viewW;
-        sharedCanvas.height = viewH;
-      }
+      try {
+        if (sharedCanvas.width !== viewW || sharedCanvas.height !== viewH) {
+          sharedCanvas.width = viewW;
+          sharedCanvas.height = viewH;
+        }
+      } catch (e) { }
       if (visible) draw();
     } else if (msg.type === 'scroll') {
       if (!visible) return;

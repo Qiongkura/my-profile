@@ -13,11 +13,8 @@
   var U = MG.util;
   var C = CFG.colors;
 
-  /* 演示模式专用固定步长。
-   * 物理是确定性积分,但步长是 dt/12,真实帧间隔 dt 会在 13~21ms 漂移,
-   * 而这套钉子布局对初始条件极敏感(实测 ±2% 的 dt 抖动会让落点散到 10 个洞),
-   * 因此"预演落点"只有在 dt 固定时才可靠。
-   * 演示模式的物理推进一律按这个固定步长走(见 _demoSteps)。 */
+  /* 演示与每日挑战共用固定玩法步长。演示要保证轨迹与预演一致,
+   * 每日挑战要保证相同输入不随设备帧率改变结果;普通模式仍使用真实 dt。 */
   var DEMO_DT = 1 / 60;
   /* 单帧最多补几步:真机偶发卡顿(切后台/系统弹窗)时不要把积压时间一次性追完,
    * 否则画面会突然跳一大段。3 步 = 50ms,足够吸收正常抖动。 */
@@ -91,6 +88,12 @@
     this._downT = 0;
     this._pendingSidebarBonus = false;
     this.rankTab = 'best_win';
+    /* 一局的游戏来源在开局时锁存。菜单里的 demoMode 只决定下一局,
+     * 不能在演示结束后关掉开关,就把同一局的奖励写成正式成绩。 */
+    this.runIsDemo = false;
+    this.bestWinAtRunStart = this.bestWin;
+    this._dailyRng = null;
+    this._fixedAcc = 0;
     this._rankBox = null;
     this._rankDragY = null;
     /* 排行榜贴图区域的实际尺寸(由 renderRank 写入,openRank/resize 使用)。
@@ -204,12 +207,8 @@
           self.sliderArmed = false;
           self._rankDragY = null;
           MG.music.suspend();
-          /* 切后台就落盘一次。
-           * 之前只在 endRound() 里写存档,而玩家很少打完整局 —— 切出去
-           * 被系统回收、或者直接杀掉进程,这一局的玩具球/图鉴/最高成绩
-           * 就全没了。玩家说的"刷新一下数据都没了"就是这个。
-           * 这里做的是"只增不减"的合并写:局内的 prizeBalls 还没并入
-           * prizeBallsTotal,所以要把两者相加后再存。 */
+          /* 切后台再保存一次权威进度。奖励在中奖时已入账,
+           * 这里不能重复叠加整局计数。 */
           self.persistProgress();
         },
         function () {
@@ -244,7 +243,15 @@
     }
 
     platform.onResize(function () {
-      /* 窗口尺寸变化时先退还在飞弹珠的投入,重建棋盘后恢复亮灯状态 */
+      /* 每日局的物理场地固定,resize 只改变显示比例。保留世界、在飞弹珠、
+       * 亮灯、投入和已发次数,不能把一次 resize 变成一次额外发球。 */
+      if (self.mode === 'daily' && self.state !== 'menu') {
+        self.computeView();
+        self._segSprites = {};
+        self.buildBg();
+        return;
+      }
+      /* 普通模式暂时保留原有重建策略,不在稳定性版本里迁移世界坐标。 */
       if (self.world && self.world.balls.length > 0) {
         for (var bi = 0; bi < self.world.balls.length; bi++) {
           var mb = self.world.balls[bi];
@@ -267,8 +274,9 @@
      * 取较大者,所以在另一台机器上不会把好成绩打回去;
      * 每日成绩只有"是今天的"才补报,否则会把昨天的分挂到今天的榜上。 */
     if (platform.syncAllScores) {
-      platform.syncAllScores(this.bestWin, this.prizeBallsTotal,
-        this.dailyBestKey === U.todayKey() ? this.dailyBest : 0);
+      var startupDaily = this.dailyBestKey === U.todayKey() ? this.dailyBest : 0;
+      platform.syncAllScores(this.bestWin, this.prizeBallsTotal, startupDaily,
+        startupDaily > 0 ? this.dailyBestKey : '');
     }
   }
 
@@ -278,7 +286,9 @@
     var p = this.platform;
     var safe = p.safeTop || 0;
     var availH = Math.max(400, p.cssH - safe);
-    var H = U.clamp(CFG.DESIGN_W * availH / p.cssW, CFG.H_MIN, CFG.H_MAX);
+    var H = this.mode === 'daily'
+      ? ((CFG.daily && CFG.daily.designH) || 1334)
+      : U.clamp(CFG.DESIGN_W * availH / p.cssW, CFG.H_MIN, CFG.H_MAX);
     var scale = Math.min(p.cssW / CFG.DESIGN_W, availH / H);
     this.view.W = CFG.DESIGN_W;
     this.view.H = H;
@@ -347,7 +357,7 @@
      * 建表约 40~90ms,放在这里(开局/重开/resize 的转场时刻)而不是等第一发
      * 松手时才做 —— 后者会让"每局第一发"卡一下,和刚修掉的换档卡顿同源。
      * round === 0 是主菜单的空棋盘,建了也用不上,跳过。 */
-    if (this.demoMode && round > 0) this._buildDemoTable();
+    if (this.runIsDemo && round > 0) this._buildDemoTable();
   };
 
   /* ================= 流程 ================= */
@@ -370,6 +380,10 @@
 
   Game.prototype.grantSidebarBonus = function () {
     if (!this._pendingSidebarBonus) return;
+    /* 每日挑战和演示局都不发复访补给:
+     * 每日挑战要保证固定起始珠数/公平性;演示局整局不写任何存档。
+     * 不消费 pending,留到下一局正式常规对局再发放,复访奖励不丢失。 */
+    if (this.runIsDemo || this.mode === 'daily') return;
     this._pendingSidebarBonus = false;
     var today = todayKey();
     if (this.platform.storage.get('mm_sidebar_date', '') === today) return;
@@ -383,7 +397,7 @@
     /* 演示模式跳过补给:避免消耗当日首局/复访标记,也避免把奖励算进演示成绩。
      * 每日挑战也跳过:棋盘和发数都是固定的,补珠会直接改写当天最好成绩,
      * 让"今天谁打得更好"变成"谁先领了补给"。 */
-    if (this.demoMode || this.mode === 'daily') return;
+    if (this.runIsDemo || this.mode === 'daily') return;
     var today = todayKey();
     if (this.platform.storage.get('mm_daily_date', '') !== today) {
       this.platform.storage.set('mm_daily_date', today);
@@ -402,6 +416,10 @@
   Game.prototype.beginRun = function (mode, round) {
     MG.music.play();
     this.mode = mode === 'daily' ? 'daily' : 'normal';
+    this.runIsDemo = !!this.demoMode;
+    this.bestWinAtRunStart = this.bestWin;
+    this._fixedAcc = 0;
+    this._dailyRng = null;
     if (this.mode === 'daily') {
       /* 日期在一次挑战内锁死:跨零点继续玩不会中途换棋盘 */
       this.dailyKey = todayKey();
@@ -410,11 +428,16 @@
       this.dailyShots = dCfg.shots || 20;
       this.dailyBest = this.platform.storage.get('mm_daily_best', 0) | 0;
       this.dailyBestKey = this.platform.storage.get('mm_daily_best_key', '');
+      /* 棋盘 RNG 与玩法 RNG 分流:钉子数量/几何消费多少随机数,
+       * 都不能改变亮灯顺序和发射抖动。 */
+      this._dailyRng = U.mulberry32((dailySeed(this.dailyKey) ^ 0x9e3779b9) >>> 0);
     } else {
       this.dailyKey = '';
       this.bank = CFG.startBank;
       this.dailyShots = -1;
     }
+    /* 每日局先切到固定逻辑场地,再构建棋盘。普通局保持原自适应高度。 */
+    this.computeView();
     this.selIdx = 0;
     this.launched = 0;
     this.wins = 0;
@@ -423,6 +446,7 @@
     this.runEarned = 0;
     this.bestShot = null;
     this.dailyNewRecord = false;
+    this.newRecord = false;
     this.prizeBalls = 0;
     this.giftCards = 0;
     this.roundEnded = false;
@@ -470,6 +494,23 @@
     this.mode = 'normal';
     this.dailyKey = '';
     this.dailyShots = -1;
+    this._dailyRng = null;
+    /* 退出当前玩法后清空局内指标。尤其不能让每日局的 maxWin 留到菜单,
+     * 否则回菜单后切后台再次 persist 会把它误写成生涯最大单次纪录。 */
+    this.maxWin = 0;
+    this.runEarned = 0;
+    this.lastEarned = 0;
+    this.newRecord = false;
+    this.dailyNewRecord = false;
+    this.prizeBalls = 0;
+    this.giftCards = 0;
+    this.wins = 0;
+    this.streak = 0;
+    this.bestShot = null;
+    this.roundNewItems = [];
+    this.runIsDemo = false;
+    this.chargeT = 0;
+    this.computeView();
     this.buildBoard(0);
     MG.audio.play('click');
   };
@@ -510,7 +551,8 @@
           best_win: this.bestWin | 0,
           total_prizes: this.prizeBallsTotal | 0,
           daily_best: dbToday | 0
-        }
+        },
+        daily_key: dbToday > 0 ? this.dailyBestKey : ''
       });
     }
     MG.audio.play('click');
@@ -578,32 +620,22 @@
    * 隔离:整局成绩不落盘、不上传排行榜、不计入图鉴解锁,退出即丢弃。
    * 入口在主页按钮区底部,不进入常规玩家的视线路径。 */
   Game.prototype.toggleDemo = function () {
+    /* 开关只属于菜单;一局的来源由 beginRun 锁存,不能中途改写。 */
+    if (this.state !== 'menu') {
+      this.fxLabel(this.view.W / 2, 200, '返回主界面后可切换演示模式',
+        { size: 22, color: '#fff8ea', life: 1.4 });
+      return;
+    }
     this.demoMode = !this.demoMode;
     this._demoTarget = null;
-    this._demoAcc = 0;
+    this._fixedAcc = 0;
+    this._demoTable = null;
+    this._demoTables = null;
     MG.audio.play('click');
-    if (this.demoMode) {
-      /* 只有已经在局内(round > 0)才立刻建表。
-       * 主菜单是 round === 0 的空棋盘,在这里建表纯属浪费 —— 之后 startGame
-       * 会 buildBoard(1),那张表立刻作废,还得再建一次。
-       * 真实路径是:主菜单开关 → 开始游戏 → buildBoard(1) 末尾预建,
-       * 建表开销落在转场里,第一发不卡。 */
-      if (this.round > 0) {
-        this._buildDemoTable();
-        /* 亮灯池从"全部 13 洞"收窄到"表能命中的洞",现有亮灯可能躺在池外,
-         * 必须立刻重排一次,否则这一发会因为够不到亮灯洞而失手。 */
-        if (this.state === 'play') this.applyLit(true);
-      }
-      this.fxLabel(this.view.W / 2, 200, '演示模式已开启(成绩不计入存档与排行)', {
-        size: 22, color: '#8affb0', life: 2.0
+    this.fxLabel(this.view.W / 2, 200,
+      this.demoMode ? '演示模式已开启(成绩不计入存档与排行)' : '演示模式已关闭', {
+        size: 22, color: this.demoMode ? '#8affb0' : '#fff8ea', life: 1.6
       });
-    } else {
-      this._demoTable = null;
-      this._demoTables = null;
-      this.litOrder = null;               /* 退出后亮灯池恢复全洞,旧顺序作废 */
-      if (this.state === 'play') this.applyLit(true);
-      this.fxLabel(this.view.W / 2, 200, '演示模式已关闭', { size: 22, color: '#fff8ea', life: 1.4 });
-    }
   };
 
   Game.prototype.cycleTheme = function () {
@@ -681,26 +713,29 @@
     if (!this.muted) MG.audio.play('click');
   };
 
-  /* 把当前进度合并写入本地存档(只增不减)。
-   *
-   * 调用时机:切后台、暂停、回主菜单、结算。
-   * 之前只在 endRound() 里写,而玩家很少打完整局 —— 切出去被系统回收,
-   * 或者直接杀进程,这一局拿到的玩具球/图鉴/最高成绩就全丢了。
-   *
-   * 关键:`prizeBalls` / `giftCards` 是"本局未结算"的数量,还没进
-   * `prizeBallsTotal`。所以这里存的是两者之和,但**不修改内存里的
-   * `prizeBallsTotal`** —— 结算时 endRound 会自己并进去。否则同一批
-   * 玩具球会被计算两次(存档里翻倍)。
-   * 读取时用 max(存档, 本次) 保证只增不减。 */
+  /* 保存当前权威进度。奖励在中奖时已经并入 Total,这里不能再加整局计数。
+   * 调用时机:中奖、切后台、暂停、回主菜单、结算。
+   * 玩具球只增不减;礼品卡是余额,消费后必须按当前值落盘。 */
   Game.prototype.persistProgress = function () {
-    if (this.demoMode) return;          /* 演示模式整局不入档 */
+    if (this.runIsDemo) return;          /* 演示局整局不入档 */
     var s = this.platform.storage;
-    var prizes = this.prizeBallsTotal + (this.prizeBalls || 0);
-    var cards = this.giftCardsTotal + (this.giftCards || 0);
-    if (prizes > (s.get('mm_prizes', 0) | 0)) s.set('mm_prizes', prizes);
-    if (cards > (s.get('mm_cards', 0) | 0)) s.set('mm_cards', cards);
+    /* Total 在中奖时已经入账,是当前唯一权威余额。这里不再叠加整局计数,
+     * 否则"保存后重开"会漏算,"结算后保存"又可能重复算。
+     * 礼品卡可被消费,必须保存当前余额,而不是只增不减的历史高水位。 */
+    /* 玩具球总数只增不减:两个标签页共用存档时,旧页面不能把新页面
+     * 已写入的更大总数覆盖回去。若存储里已有更高值,采纳它作为权威值。
+     * 礼品卡是可消费余额,所以必须按当前余额写入,不能取历史最大值。 */
+    var storedPrizes = Math.max(0, s.get('mm_prizes', 0) | 0);
+    if (storedPrizes > this.prizeBallsTotal) {
+      this.prizeBallsTotal = storedPrizes;
+    } else if (storedPrizes !== this.prizeBallsTotal) {
+      s.set('mm_prizes', this.prizeBallsTotal);
+    }
+    if ((s.get('mm_cards', 0) | 0) !== this.giftCardsTotal) {
+      s.set('mm_cards', this.giftCardsTotal);
+    }
 
-    /* 最高单次:每日挑战不参与(和 endRound 的口径一致) */
+    /* 最高单次:每日挑战不参与。新纪录徽章以开局快照为准,见 endRound。 */
     if (this.mode !== 'daily' && this.maxWin > this.bestWin && this.maxWin > 0) {
       this.bestWin = this.maxWin;
       s.set('mm_bestwin', this.bestWin);
@@ -720,7 +755,7 @@
     if (this.roundEnded) return;
     this.roundEnded = true;
     /* 演示模式:整局成绩不落盘、不上传,退出即丢弃 */
-    if (this.demoMode) {
+    if (this.runIsDemo) {
       this.lastEarned = this.maxWin;
       this.state = 'result';
       this.stateT = 0;
@@ -731,28 +766,26 @@
      * 只是不参与"最大单次纪录"和好友排行 —— 每日棋盘每天固定,
      * 上传到生涯排行会和常规对局混在一起比较,失去意义。
      *
-     * 存档写入统一走 persistProgress:它做 max 合并,并且把本局未结算的
-     * prizeBalls/giftCards 也算进去。这里再单独写一遍会和它打架。 */
+     * 存档统一走 persistProgress;奖励已在中奖时入账,这里只保存权威值。 */
     if (this.mode !== 'daily') {
-      this.newRecord = this.maxWin > this.bestWin && this.maxWin > 0;
+      this.newRecord = this.maxWin > this.bestWinAtRunStart && this.maxWin > 0;
     }
-    /* 每日挑战:记录当天最好成绩(按总赢取,不看单发) */
+    /* 每日挑战:记录当天最好成绩(按总赢取,不看单发)。
+     * 0 分只是"今天还没赢",不能标成新纪录。 */
     if (this.mode === 'daily') {
-      if (this.dailyKey !== this.dailyBestKey || this.runEarned > this.dailyBest) {
+      var dailyNewDay = this.dailyKey !== this.dailyBestKey;
+      var prevDailyBest = this.dailyBest;
+      if (dailyNewDay || this.runEarned > prevDailyBest) {
         this.dailyBest = this.runEarned;
         this.dailyBestKey = this.dailyKey;
-        this.dailyNewRecord = true;
+        this.dailyNewRecord = this.runEarned > 0 && (dailyNewDay || this.runEarned > prevDailyBest);
         this.platform.storage.set('mm_daily_best', this.dailyBest);
         this.platform.storage.set('mm_daily_best_key', this.dailyBestKey);
       }
     }
     this.lastEarned = this.maxWin;
-    this.prizeBallsTotal += this.prizeBalls;
-    this.giftCardsTotal += this.giftCards;
-    /* 本局的量已并入 Total,清零避免 persistProgress 重复累加。
-     * 结算之后再切后台就不会把同一批玩具球又存一遍。 */
-    this.prizeBalls = 0;
-    this.giftCards = 0;
+    /* 奖励已在中奖时入账;整局计数保留给结算页和续命后的第二次结算。
+     * 这里只持久化权威余额,不折叠、不清零,因此不会漏算或重复累计。 */
     this.persistProgress();
     this.state = 'result';
     this.stateT = 0;
@@ -761,7 +794,8 @@
      * uploadScore 内部只上传"变大了"的项,所以这里传全量不会浪费请求。 */
     if (this.platform.uploadScore) {
       var dbForUpload = (this.dailyBestKey === U.todayKey()) ? this.dailyBest : 0;
-      this.platform.uploadScore(this.bestWin, this.prizeBallsTotal, dbForUpload);
+      this.platform.uploadScore(this.bestWin, this.prizeBallsTotal, dbForUpload,
+        dbForUpload > 0 ? this.dailyBestKey : '');
     }
     this.platform.captureShareCard && this.platform.captureShareCard();
     MG.audio.play(this.newRecord ? 'record' : 'over');
@@ -811,13 +845,21 @@
    * 用 _litPoolSig 而不是 litOrder.length !== holes.length 来判断"顺序是否陈旧":
    * 演示模式的池子本来就不是 13 个,拿长度比会每次切档都误判成陈旧并重排,
    * 正好破坏上面"切档不重排"的规则。 */
+  /* 只让影响每日玩法的随机数走日期随机流;视觉、音效和图鉴抽取仍独立。 */
+  Game.prototype.playRandom = function () {
+    return this.mode === 'daily' && this._dailyRng ? this._dailyRng() : Math.random();
+  };
+  Game.prototype.playRand = function (a, b) {
+    return a + this.playRandom() * (b - a);
+  };
+
   Game.prototype.applyLit = function (reshuffle) {
     var holes = this.board.holes;
     var i;
     var litN = Math.min(this.tier().lit, holes.length);
 
     var pool = null;
-    if (this.demoMode && this._demoTables) {
+    if (this.runIsDemo && this._demoTables) {
       pool = this._demoReachable();
       /* 池子比需要亮的还少就别用了(理论上不会:DEMO_COVER=6 > 最大亮灯 5),
        * 宁可退回全洞亮,也不要画出比档位少的灯 */
@@ -829,7 +871,7 @@
       var order = pool ? pool.slice() : [];
       if (!pool) for (i = 0; i < holes.length; i++) order.push(i);
       for (i = order.length - 1; i > 0; i--) {
-        var k = Math.floor(Math.random() * (i + 1));
+        var k = Math.floor(this.playRandom() * (i + 1));
         var tmp = order[i]; order[i] = order[k]; order[k] = tmp;
       }
       this.litOrder = order;
@@ -841,7 +883,7 @@
       var all = [];
       for (i = 0; i < holes.length; i++) all.push(i);
       for (i = all.length - 1; i > 0; i--) {
-        var k2 = Math.floor(Math.random() * (i + 1));
+        var k2 = Math.floor(this.playRandom() * (i + 1));
         var t2 = all[i]; all[i] = all[k2]; all[k2] = t2;
       }
       this.litOrder = all;
@@ -916,7 +958,10 @@
     if (!this.charging) return;
     this.charging = false;
     if (this.state !== 'play') return;
-    var quick = (this.time - this._downT) < CFG.launcher.tapJudge;
+    var fixedPlay = this.mode === 'daily' || this.runIsDemo;
+    var quick = fixedPlay
+      ? this.chargeT < CFG.launcher.tapJudge
+      : (this.time - this._downT) < CFG.launcher.tapJudge;
     var power = quick ? CFG.launcher.tapPower : this.chargePower();
     this.launch(power);
   };
@@ -978,7 +1023,7 @@
     this.bank -= tier.cost;
     this.launched++;
     /* 演示模式不累加生涯发射数,否则关闭演示后会把假数据写进存档 */
-    if (!this.demoMode) {
+    if (!this.runIsDemo) {
       this.totalLaunches++;
       this.platform.storage.set('mm_total_launches', this.totalLaunches);
     }
@@ -990,7 +1035,7 @@
     var spawnX, spawnVx, spawnVy, demoPower = null;
     this._demoTarget = null;   /* 每发都重置,避免上一发残留 */
 
-    if (this.demoMode) {
+    if (this.runIsDemo) {
       var shot = this._demoShot(power);
       if (shot) {
         spawnX = shot.params.x;
@@ -1015,10 +1060,10 @@
         lp = frac + (1 - frac) * ((power - cp) / (1 - cp));
       }
       var speed = U.lerp(CFG.launcher.minSpeed, CFG.launcher.maxSpeed, lp);
-      var jx = U.rand(-16, 16);
+      var jx = this.playRand(-16, 16);
       spawnX = lane.spawn.x + jx * 0.4;
       spawnVx = jx * 3;
-      spawnVy = -speed * U.rand(0.975, 1.025);
+      spawnVy = -speed * this.playRand(0.975, 1.025);
     }
 
     var skin = this.skinIdx++ % C.marbleTints.length;
@@ -1027,7 +1072,7 @@
     m.bet = tier.cost;
     m.mult = tier.mult;
     /* 常规对局才录轨迹:演示模式的轨迹没有分享价值,而且每发都录会白占内存 */
-    if (!this.demoMode) m.path = [];
+    if (!this.runIsDemo) m.path = [];
     this.world.addBall(m);
     this.launcherCool = CFG.launcher.cooldown;
     this.launcherPulse = 1;
@@ -1263,7 +1308,7 @@
         if (b.holes[i].lit && tier.table[i]) pool.push(i);
       }
       if (pool.length) {
-        var pick = pool[Math.floor(Math.random() * pool.length)];
+        var pick = pool[Math.floor(this.playRandom() * pool.length)];
         return { idx: pick, params: tier.table[pick], exact: (order[oi] === want) };
       }
     }
@@ -1370,12 +1415,12 @@
       var sCfg = CFG.streak || {};
       var sMin = sCfg.minStreak || 3;
       var sBonus = 0;
-      if (this.streak >= sMin && !this.demoMode) {
+      if (this.streak >= sMin && !this.runIsDemo) {
         sBonus = sCfg.bonusBalls || 0;
         this.bank += sBonus;
       }
       /* 演示模式不刷新生涯连胜,否则关闭演示后正常中一球就会把假连胜落盘 */
-      if (!this.demoMode) {
+      if (!this.runIsDemo) {
         if (this.streak > this.bestStreak) this.bestStreak = this.streak;
         this.totalWins++;
         this.platform.storage.set('mm_total_wins', this.totalWins);
@@ -1385,11 +1430,18 @@
       this.prizeBalls += 1;
       var gotCard = (m.mult || 2) >= CFG.giftCardMult;
       if (gotCard) this.giftCards += 1;
+      /* 中奖即入账且只入账一次。prizeBalls/giftCards 是整局展示计数,
+       * Total 是存档和排行榜的权威值;两条生命周期从此不再互相补偿。 */
+      if (!this.runIsDemo) {
+        this.prizeBallsTotal += 1;
+        if (gotCard) this.giftCardsTotal += 1;
+        this.persistProgress();
+      }
       hole.flash = 1;
       MG.fx.drop(this.fx, m.x, m.y, m.r, (m.style && m.style.color) || C.marbleTints[m.skin % C.marbleTints.length]);
 
       /* 演示模式不抽图鉴:避免用必中刷满收藏进度 */
-      var colDraw = (!this.demoMode && MG.collection) ? MG.collection.drawPrize() : null;
+      var colDraw = (!this.runIsDemo && MG.collection) ? MG.collection.drawPrize() : null;
       if (colDraw && colDraw.isNew) {
         if (this.roundNewItems.indexOf(colDraw.item.name) < 0) this.roundNewItems.push(colDraw.item.name);
         this.fxLabel(this.view.W / 2, b.floorY - 235, '★ 解锁新图鉴: ' + colDraw.item.name, { size: 26, color: '#ffd166', life: 1.8 });        MG.audio.play('star');
@@ -1414,7 +1466,7 @@
       MG.fx.text(this.fx, this.view.W / 2, b.floorY - 196, '中 奖  ×' + (m.mult || 2), { size: 56, color: '#e8352e', life: 1.6 });
       this.fxLabel(hole.cx, b.floorY - 118, '+' + gained + ' 颗  玩具球+1' + (gotCard ? '  礼品卡+1' : ''), { size: 26, color: '#fff8ea', life: 1.5 });
       /* 本局累计收益:每日挑战按这个数比名次 */
-      if (!this.demoMode) this.runEarned += gained + sBonus;
+      if (!this.runIsDemo) this.runEarned += gained + sBonus;
       /* 精彩一球:记下发球到落洞的完整轨迹,结算页可以回看。
        * 只留"本局单发收益最高"的那一球,避免每局都存十几条轨迹。 */
       this._rememberShot(idx, gained + sBonus, m);
@@ -1456,47 +1508,37 @@
 
     if (this.state !== 'play') return;
 
+    /* 演示和每日挑战的整套玩法都按固定步长推进,不只是 world.step。
+     * 球龄、卡球解救、捕获和结束计时也因此与渲染帧分割无关。
+     * 普通模式仍按原来的真实 dt 更新,不改变手感。 */
+    var fixedPlay = this.runIsDemo || this.mode === 'daily';
+    var playSteps = 1;
+    if (fixedPlay) {
+      playSteps = 0;
+      this._fixedAcc = (this._fixedAcc || 0) + dt;
+      while (this._fixedAcc >= DEMO_DT && playSteps < DEMO_MAX_STEPS) {
+        this._fixedAcc -= DEMO_DT;
+        playSteps++;
+      }
+      if (this._fixedAcc > DEMO_DT * DEMO_MAX_STEPS) this._fixedAcc = 0;
+    }
+    for (var ps = 0; ps < playSteps; ps++) {
+      this.updatePlay(fixedPlay ? DEMO_DT : dt);
+    }
+  };
+
+  Game.prototype.updatePlay = function (dt) {
     var b = this.board;
     var i;
 
-    /* 演示模式:物理按固定步长 DEMO_DT 推进,用累加器把真实经过时间换成整数步。
-     *
-     * 为什么必须固定步长:预演用的是 1/60,真实推进若用浮动的 dt,
-     * 落点就和预演不一致(实测 ±2% 的 dt 抖动能把落点打散到 10 个洞)。
-     *
-     * 为什么用累加器而不是直接 dt = DEMO_DT:
-     *   直接覆盖会让物理在这台设备的刷新率下"按帧数走",120Hz 上就是 2 倍速。
-     *   累加器只在累积够一个 DEMO_DT 时前进一步,所以:
-     *     - 60Hz:每帧 1 步,流速正确;
-     *     - 120Hz:约每 2 帧 1 步,流速仍正确,轨迹序列与 60Hz 完全一致(都是同一串 DEMO_DT 步);
-     *     - 30Hz:每帧 2 步,流速正确。
-     *   落点只取决于"推进了多少步",所以三种刷新率下必中效果相同。
-     *
-     * 卡顿兜底:单帧最多补 DEMO_MAX_STEPS 步。切后台回来时 dt 可能很大,
-     * 不设上限会让球瞬移一大段;丢弃多余时间比画面跳变好。 */
-    var demoSteps = 0;
-    if (this.demoMode) {
-      this._demoAcc = (this._demoAcc || 0) + dt;
-      while (this._demoAcc >= DEMO_DT && demoSteps < DEMO_MAX_STEPS) {
-        this._demoAcc -= DEMO_DT;
-        demoSteps++;
-      }
-      /* 积压超过上限直接清零,避免恢复后连续多帧追赶 */
-      if (this._demoAcc > DEMO_DT * DEMO_MAX_STEPS) this._demoAcc = 0;
-    }
-
+    /* update() 已决定本步使用固定 DEMO_DT 还是普通模式的真实 dt。 */
     if (this.charging && this.world.balls.length === 0 && this.launcherCool <= 0) {
       this.chargeT += dt;
     }
     this.launcherCool -= dt;
     this.launcherPulse = Math.max(0, this.launcherPulse - dt * 4);
 
-    if (this.demoMode) {
-      /* 演示模式:按固定步长推进物理(可能 0 步),视觉计时用真实 dt */
-      for (i = 0; i < demoSteps; i++) this.world.step(DEMO_DT, 12);
-    } else {
-      this.world.step(dt, 12);
-    }
+    this.world.step(dt, 12);
 
     var balls = this.world.balls;
     var alive = 0;
@@ -1567,8 +1609,8 @@
         if (m.stuckTotal > 2.2 && !(m.rescueCd > 0)) {
           m.rescueCd = 0.6;
           m.rescues = (m.rescues || 0) + 1;
-          m.vx += U.rand(-240, 240);
-          m.vy += U.rand(60, 150);
+          m.vx += this.playRand(-240, 240);
+          m.vy += this.playRand(60, 150);
           MG.fx.text(this.fx, m.x, m.y - 26, '解救', { size: 18, color: '#9a9a9a', life: 0.7 });
         }
         if (m.rescues > 4 || m.age > 25) {
