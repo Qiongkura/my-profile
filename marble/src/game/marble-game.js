@@ -85,7 +85,9 @@
     this.charging = false;
     this.chargeT = 0;
     this.sliderArmed = false;
-    this._downT = 0;
+    this._press = null;
+    this._chargeKey = null;
+    this._dragPower = null;
     this._pendingSidebarBonus = false;
     this.rankTab = 'best_win';
     /* 一局的游戏来源在开局时锁存。菜单里的 demoMode 只决定下一局,
@@ -111,7 +113,7 @@
     this._onCycleMusic = function () { self.cycleMusic(); };
     this._onBackHome = function () { self.backToMenu(); };
     this._onPause = function () {
-      self.state = 'pause'; self.stateT = 0; self.charging = false;
+      self.state = 'pause'; self.stateT = 0; self.cancelInput();
       /* 暂停先落盘:暂停页是最可能"直接杀进程"的地方 */
       self.persistProgress();
       MG.music.pause();
@@ -195,17 +197,18 @@
         var dy = self._rankDragY - p2.y;
         self._rankDragY = p2.y;
         if (Math.abs(dy) >= 2) self.platform.postOpenData({ type: 'scroll', dy: dy });
+      } else {
+        self.handleMove(pt);
       }
     });
     platform.onTouch('up', function (pt) { self.handleUp(pt); });
+    platform.onTouch('cancel', function () { self.cancelInput(); });
 
     /* 前后台生命周期与音频打断恢复 */
     if (platform.onLifecycle) {
       platform.onLifecycle(
         function () {
-          self.charging = false;
-          self.sliderArmed = false;
-          self._rankDragY = null;
+          self.cancelInput();
           MG.music.suspend();
           /* 切后台再保存一次权威进度。奖励在中奖时已入账,
            * 这里不能重复叠加整局计数。 */
@@ -328,18 +331,16 @@
     this._demoTable = null;
     this._demoTables = null;
 
-    this.world = new MG.physics.World({
-      gravity: CFG.gravity, maxSpeed: CFG.maxSpeed, airDrag: CFG.airDrag
-    });
+    this.world = createWorld();
     var i;
     for (i = 0; i < this.board.pegs.length; i++) {
       var peg = this.board.pegs[i];
-      peg.kind = 'peg'; peg.e = 0.12;
+      peg.kind = 'peg'; peg.e = 0.36;
       this.world.addCircle(peg);
     }
     for (i = 0; i < this.board.bumpers.length; i++) {
       var bumper = this.board.bumpers[i];
-      bumper.e = 0.25;
+      bumper.e = 0.58;
       this.world.addCircle(bumper);
     }
     for (i = 0; i < this.board.dividers.length; i++) this.world.addSeg(this.board.dividers[i]);
@@ -350,7 +351,11 @@
 
     this.endTimer = -1;
     this.launcherCool = 0;
-    this.charging = false;
+    this.launcherPulse = 0;
+    this._readyBall = null;
+    this._strike = null;
+    this._recoil = 0;
+    this.cancelInput();
     this.buildBg();
 
     /* 演示模式:棋盘建好后立刻把参数表算出来。
@@ -481,9 +486,7 @@
   };
 
   Game.prototype.backToMenu = function () {
-    this.charging = false;
-    this.sliderArmed = false;
-    this._rankDragY = null;
+    this.cancelInput();
     /* 回主菜单前落盘:这是"中途退出"的主要路径,不存就白打了 */
     this.persistProgress();
     this.platform.postOpenData && this.platform.postOpenData({ type: 'hide' });
@@ -896,6 +899,15 @@
 
   /* ================= 输入:按住蓄力 / 松手发射 ================= */
 
+  Game.prototype.cancelInput = function () {
+    this._press = null;
+    this._chargeKey = null;
+    this._dragPower = null;
+    this.charging = false;
+    this.sliderArmed = false;
+    this._rankDragY = null;
+  };
+
   Game.prototype.handleDown = function (pt) {
     MG.audio.unlock();
     MG.music.unlock();
@@ -924,8 +936,14 @@
         }
       }
     }
-    if (this.state !== 'play') return;
+    if (this.state !== 'play' || this.charging) return;
     if (this.world.balls.length > 0) {
+      if (this.mode === 'normal' && !this.runIsDemo &&
+          p.x >= 0 && p.x <= this.board.W && p.y >= this.board.backH && p.y <= this.board.floorY) {
+        p.ball = this.world.balls[0];
+        this._press = p;
+        return;
+      }
       this.fxLabel(this.board.lane.cx - 10, this.board.lane.floorY - 130, '等上一颗落定', { size: 22, color: '#fff8ea', life: 0.8 });
       return;
     }
@@ -933,9 +951,58 @@
       this.fxLabel(this.board.lane.cx - 10, this.board.lane.floorY - 80, '弹珠不够', { size: 22, color: '#e8352e' });
       return;
     }
+    /* 右侧发射道是弹簧拉杆,按住不动不会蓄力。GO 保留长按操作,
+     * 开始下拉后同样由位移控制。按下时确定行程,回推时按原路减力。 */
+    var l = CFG.launcher, lane = this.board.lane;
+    p.travel = U.clamp(this.view.H - p.y - l.edgeGap, l.dragStart * 2, l.dragRange);
+    p.onRod = (p.x >= lane.x0 && p.x <= this.board.W && p.y >= lane.top && p.y <= lane.floorY) ||
+      (Math.abs(p.x - lane.cx) <= 48 && p.y >= lane.spawn.y - CFG.ballR && p.y <= lane.plunger.guideY + 8);
+    if (p.onRod) p.travel = lane.plunger.stroke;
+    p.slack = Math.min(l.dragStart, p.travel * 0.2);
+    this._dragPower = p.onRod ? 0 : null;
+    this._press = p;
     this.charging = true;
     this.chargeT = 0;
-    this._downT = this.time;
+  };
+
+  Game.prototype.handleMove = function (pt) {
+    var start = this._press;
+    if (this.state !== 'play' || !start) return;
+    var p = this.toLogical(pt.x, pt.y);
+    var dx = p.x - start.x, dy = p.y - start.y;
+    if (start.ball) {
+      /* 只识别一次明确的横划,按下时的球已落定也不能操作下一颗。 */
+      if (Math.abs(dx) >= CFG.nudge.swipe && Math.abs(dx) > 1.5 * Math.abs(dy)) {
+        this._press = null;
+        if (start.ball === this.world.balls[0]) this.nudge(dx < 0 ? -1 : 1);
+      }
+    } else if (this.charging) {
+      if (this._dragPower != null || (Math.abs(dy) >= start.slack && Math.abs(dy) > Math.abs(dx))) {
+        /* 上推回原位就卸力,继续向上也不能触发计时发射。 */
+        this._dragPower = U.clamp(dy / start.travel, 0, 1);
+        if (this._dragPower === 1 && !start.atStop) {
+          start.atStop = true;
+          this.platform.vibrate();
+        }
+      }
+    }
+  };
+
+  Game.prototype.nudge = function (direction) {
+    if (this.state !== 'play' || this.mode !== 'normal' || this.runIsDemo || Math.abs(direction) !== 1) return false;
+    var m = this.world.balls[0], b = this.board, n = CFG.nudge;
+    if (!m || m.dead || !m.nudgeReady || m.age - m.lastNudge < n.cooldown) return false;
+    /* 第一排钉子比弹道口高,一撞上就允许拨,反弹向上时仍然有效。 */
+    var divider = b.dividers[0];
+    if (m.x >= b.lane.x0 - m.r || (!m.hitPin && m.y < CFG.layout.pegTop) ||
+        m.y >= divider.y1 - m.r - divider.half) return false;
+    m.vx += direction * n.impulse;
+    m.nudges++;
+    m.nudgeReady = false;
+    m.lastNudge = m.age;
+    MG.audio.play('click', { vol: 0.6, pitch: 0.7 });
+    this.platform.vibrate();
+    return true;
   };
 
   Game.prototype.setChannelVolume = function (sl, x) {
@@ -952,18 +1019,21 @@
     }
   };
 
-  Game.prototype.handleUp = function () {
+  Game.prototype.handleUp = function (pt) {
     this._rankDragY = null;
     if (this.sliderArmed) { this.sliderArmed = false; return; }
+    if (pt && this._chargeKey) return;
+    if (pt) this.handleMove(pt);
+    var press = this._press;
+    this._press = null;
     if (!this.charging) return;
-    this.charging = false;
-    if (this.state !== 'play') return;
-    var fixedPlay = this.mode === 'daily' || this.runIsDemo;
-    var quick = fixedPlay
-      ? this.chargeT < CFG.launcher.tapJudge
-      : (this.time - this._downT) < CFG.launcher.tapJudge;
-    var power = quick ? CFG.launcher.tapPower : this.chargePower();
-    this.launch(power);
+    var l = CFG.launcher;
+    var cancel = this._dragPower != null && press && this._dragPower * press.travel <= press.slack / 2;
+    var quick = this._dragPower == null && this.chargeT < l.tapJudge;
+    var pull = this.chargePower();
+    this.cancelInput();
+    /* GO 短按沿用轻弹力度,回弹仍从松手时的实际位置开始。 */
+    if (!cancel && this.state === 'play') this.launch(quick ? l.tapPower : pull, pull || l.tapPower);
   };
 
   Game.prototype.handleKey = function (msg) {
@@ -983,27 +1053,59 @@
       this.selectTier(msg.index);
       return;
     }
+    if (msg.action === 'nudge') {
+      this.nudge(msg.direction);
+      return;
+    }
     if (msg.action === 'charge') {
+      var key = msg.code || 'charge';
       if (msg.down) {
-        if (this.charging || this.world.balls.length > 0 || this.bank < this.tier().cost) return;
+        if (this.charging || this._press || this.world.balls.length > 0 || this.bank < this.tier().cost) return;
         MG.audio.unlock();
         MG.music.unlock();
         this.charging = true;
         this.chargeT = 0;
-        this._downT = this.time;
-      } else {
+        this._chargeKey = key;
+      } else if (this._chargeKey === key) {
         this.handleUp();
       }
     }
   };
 
   Game.prototype.chargePower = function () {
-    var c = (this.chargeT * CFG.launcher.chargeSpeed) % 1;
-    if (c < 0) c += 1;
-    return c < 0.5 ? c * 2 : 2 - c * 2;
+    if (this._dragPower != null) return this._dragPower;
+    var l = CFG.launcher;
+    var rise = 0.5 / l.chargeSpeed, period = 2 * rise + l.fullHold;
+    var t = this.chargeT % period;
+    /* 保留原来上升速度,峰值稍停。舍去不同帧分割带来的浮点尾差。 */
+    return Math.round(Math.min(1, t / rise, (period - t) / rise) * 1e6) / 1e6;
   };
 
-  Game.prototype.launch = function (power) {
+  /* 待发时球停在托珠口。松手后仍用同一颗球,直到杆头接触才有初速度。 */
+  Game.prototype.loadedBall = function () {
+    if (!this._readyBall) {
+      var spawn = this.board.lane.spawn;
+      var skin = this.skinIdx % C.marbleTints.length;
+      this._readyBall = new MG.entities.Marble(spawn.x, spawn.y, 0, 0, skin);
+      this._readyBall.style = MG.collection ? MG.collection.getBallAppearance(skin, C.marbleTints) : null;
+    }
+    return this._readyBall;
+  };
+
+  Game.prototype.plungerOffset = function () {
+    var stroke = this.board.lane.plunger.stroke;
+    if (this.charging) return stroke * this.chargePower();
+    if (this._strike) {
+      /* 弹簧从静止释放,按简谐运动的首个四分之一周期加速。 */
+      return this._strike.distance * Math.cos(this._strike.time / CFG.launcher.returnTime * Math.PI / 2);
+    }
+    /* 碰到止挡后的短暂回震,不再向球施加冲量。 */
+    if (this.launcherPulse <= 0) return 0;
+    var t = 1 - this.launcherPulse;
+    return this._recoil * Math.exp(-6 * t) * Math.abs(Math.sin(4 * Math.PI * t));
+  };
+
+  Game.prototype.launch = function (power, releasedPull) {
     if (this.state !== 'play' || this.launcherCool > 0) return;
     if (this.world.balls.length > 0) {
       this.fxLabel(this.board.lane.cx - 10, this.board.lane.floorY - 130, '等上一颗落定', { size: 22, color: '#fff8ea', life: 0.8 });
@@ -1032,51 +1134,36 @@
      * 改为从"当前亮灯洞"里挑一个,用预计算表反解出能落进它的发射参数。
      * 玩家松手看到的灯,和他松手前一帧看到的灯是同一批 —— 没有任何跳变。 */
     var lane = this.board.lane;
-    var spawnX, spawnVx, spawnVy, demoPower = null;
-    this._demoTarget = null;   /* 每发都重置,避免上一发残留 */
+    this._demoTarget = null;
+    var shot = this.runIsDemo && this._demoShot(power);
+    if (shot) this._demoTarget = this.board.holes[shot.idx];
+    var params = shot ? shot.params : this._launchParams(power, this.playRand(-4, 4), this.playRand(0.996, 1.004));
 
-    if (this.runIsDemo) {
-      var shot = this._demoShot(power);
-      if (shot) {
-        spawnX = shot.params.x;
-        spawnVx = shot.params.vx;
-        spawnVy = shot.params.vy;
-        demoPower = shot.params.power;
-        this._demoTarget = this.board.holes[shot.idx];
-      }
-    }
-
-    if (demoPower === null) {
-      /* 正常对局,或演示模式反解失败:走常规的蓄力换算 + 发射抖动 */
-      var cp = CFG.launcher.crestPower;
-      var crest = this.board.crestSpeed || CFG.launcher.crestSpeed;
-      var frac = (crest - CFG.launcher.minSpeed) / (CFG.launcher.maxSpeed - CFG.launcher.minSpeed);
-      var lp;
-      if (power <= cp) {
-        var t = power / cp;
-        t = t * t * (3 - 2 * t);
-        lp = t * frac;
-      } else {
-        lp = frac + (1 - frac) * ((power - cp) / (1 - cp));
-      }
-      var speed = U.lerp(CFG.launcher.minSpeed, CFG.launcher.maxSpeed, lp);
-      var jx = this.playRand(-16, 16);
-      spawnX = lane.spawn.x + jx * 0.4;
-      spawnVx = jx * 3;
-      spawnVy = -speed * this.playRand(0.975, 1.025);
-    }
-
-    var skin = this.skinIdx++ % C.marbleTints.length;
-    var m = new MG.entities.Marble(spawnX, lane.spawn.y, spawnVx, spawnVy, skin);
-    m.style = MG.collection ? MG.collection.getBallAppearance(skin, C.marbleTints) : null;
+    var m = this.loadedBall();
+    this._readyBall = null;
+    this.skinIdx++;
     m.bet = tier.cost;
     m.mult = tier.mult;
     /* 常规对局才录轨迹:演示模式的轨迹没有分享价值,而且每发都录会白占内存 */
     if (!this.runIsDemo) m.path = [];
     this.world.addBall(m);
     this.launcherCool = CFG.launcher.cooldown;
+    if (releasedPull != null) {
+      this._strike = { ball: m, params: params, distance: lane.plunger.stroke * releasedPull, time: 0 };
+    } else {
+      /* 直接指定初速的模拟从碰撞瞬间开始。 */
+      this.strikeBall(m, params);
+    }
+  };
+
+  Game.prototype.strikeBall = function (m, params) {
+    var lane = this.board.lane;
+    m.x = params.x;
+    m.vx = params.vx;
+    m.vy = params.vy;
+    this._recoil = 8 * params.power;
     this.launcherPulse = 1;
-    MG.audio.play('launch');
+    MG.audio.play('launch', { pitch: 0.83 + params.power * 0.24, vol: 0.48 + params.power * 0.52 });
     MG.fx.burst(this.fx, lane.spawn.x, lane.spawn.y, '#ffd166', 10, 240);
   };
 
@@ -1128,8 +1215,14 @@
    * 反解靠一张预计算表:开局/换布局时枚举合法发射参数,跑影子物理记录落点。
    * 实测 13 个洞全部可达,建表约 112 次预演。 */
 
-  /* 复刻 launch() 的参数换算:蓄力值 + 横向抖动 + 速度系数 → 初始状态 */
-  Game.prototype._demoParams = function (power, jx, kSpeed) {
+  function createWorld() {
+    return new MG.physics.World({
+      gravity: CFG.gravity, maxSpeed: CFG.maxSpeed, airDrag: CFG.airDrag, hz: CFG.physicsHz
+    });
+  }
+
+  /* 实发与预演共用同一条弹簧曲线。 */
+  Game.prototype._launchParams = function (power, jx, kSpeed) {
     var L = CFG.launcher;
     var cp = L.crestPower;
     var crest = this.board.crestSpeed || L.crestSpeed;
@@ -1137,8 +1230,7 @@
     var lp;
     if (power <= cp) {
       var t = power / cp;
-      t = t * t * (3 - 2 * t);
-      lp = t * frac;
+      lp = t * t * frac;
     } else {
       lp = frac + (1 - frac) * ((power - cp) / (1 - cp));
     }
@@ -1155,9 +1247,7 @@
    * 用独立 World,几何数组只读共享(预演期间不会重建棋盘),只有弹珠是新的。 */
   Game.prototype._predictHole = function (x, y, vx, vy) {
     var b = this.board;
-    var w = new MG.physics.World({
-      gravity: CFG.gravity, maxSpeed: CFG.maxSpeed, airDrag: CFG.airDrag
-    });
+    var w = createWorld();
     w.circles = this.world.circles;
     w.segs = this.world.segs;
 
@@ -1166,11 +1256,9 @@
 
     /* 发射点在弹道内,必须先飞出场再判定"滚回弹道",否则第一步就误判 */
     var leftLane = false;
-    /* 上限 300 步 = 5 秒。实测进洞预演平均 137 步、p90 = 164、最坏 200,
-     * 300 留了 50% 余量。超过 5 秒还在场内打转的球,真实对局里也会被
-     * "解救"逻辑退款,不可能进洞,所以提前放弃是安全的。 */
-    for (var s = 0; s < 300; s++) {
-      w.step(DEMO_DT, 12);
+    /* 长屏多次撞柱可能超过 5 秒。只收录 7 秒内自然入洞的轨迹。 */
+    for (var s = 0; s < 420; s++) {
+      w.step(DEMO_DT);
 
       /* 进洞:与真实捕获条件完全一致 */
       if (probe.y > b.capY - 6 && probe.y < b.floorY + 30 && probe.x < b.lane.x0 - 10) {
@@ -1178,7 +1266,7 @@
       }
       if (probe.y > b.floorY + 40) return -1;
       if (!leftLane && probe.x < b.lane.x0 - 20) leftLane = true;
-      if (leftLane && probe.x > b.lane.x0 - 5 && probe.y > b.lane.floorY - 190) return -1;
+      if (leftLane && probe.x > b.lane.x0 - 5 && probe.y > b.lane.spawn.y - 6) return -1;
     }
     return -1;
   };
@@ -1224,7 +1312,7 @@
       for (jx = 0; jx <= 16 && found < DEMO_COVER; jx++) {
         for (si = 0; si < (jx === 0 ? 1 : 2) && found < DEMO_COVER; si++) {
           for (ki = 0; ki < ks.length && found < DEMO_COVER; ki++) {
-            pr = this._demoParams(DEMO_POWERS[i], jx * (si === 0 ? 1 : -1), ks[ki]);
+            pr = this._launchParams(DEMO_POWERS[i], jx * (si === 0 ? 1 : -1), ks[ki]);
             idx = this._predictHole(pr.x, y, pr.vx, pr.vy);
             if (idx >= 0 && !table[idx]) { table[idx] = pr; found++; }
           }
@@ -1331,17 +1419,27 @@
   Game.prototype.onWorldEvent = function (e) {
     switch (e.type) {
       case 'peg': {
+        e.ball.hitPin = true;
         e.circle.flash = 1;
         MG.fx.burst(this.fx, e.x, e.y, e.circle.led === 'red' ? '#ff8a7a' : (e.circle.led === 'green' ? '#8affb0' : '#ffffff'), 4, 130);
-        if (e.speed > 70) MG.audio.play('peg', { pitch: U.rand(0.9, 1.2) });
+        if (e.speed > 70 && e.ball.pegSndT <= 0) {
+          e.ball.pegSndT = 0.035;
+          var strength = Math.min(1, e.speed / 900);
+          MG.audio.play('peg', { pitch: 0.9 + 0.25 * strength, vol: 0.24 + 0.76 * strength });
+        }
         break;
       }
       case 'bumper': {
         e.circle.pulse = 1;
+        var rearmed = e.fired && e.ball.nudges === 1 && !e.ball.nudgeReady;
+        if (rearmed) {
+          e.ball.nudgeReady = true;
+          if (e.ball.age - e.ball.lastNudge >= CFG.nudge.cooldown) this.platform.vibrate();
+        }
         MG.fx.ring(this.fx, e.x, e.y, '#ffffff', 54, 0.3, 3);
         if (!(e.circle.sndCd > 0)) {
           e.circle.sndCd = 0.15;
-          MG.audio.play('bumper', { vol: Math.min(1, 0.4 + e.speed / 2000) });
+          MG.audio.play('bumper', { vol: Math.min(1, 0.4 + e.speed / 1400), pitch: rearmed ? 1.25 : 1 });
         }
         break;
       }
@@ -1365,7 +1463,9 @@
 
   Game.prototype.refund = function (m) {
     this.bank += (m.bet || 1);
-    MG.fx.drop(this.fx, m.x, m.y, m.r, C.marbleTints[m.skin % C.marbleTints.length]);
+    /* 弱发滚回托珠口,原珠留在杆头。只重置飞行状态,保留颜色与旋转角。 */
+    this.skinIdx--;
+    this.loadedBall().spin = m.spin;
     m.dead = true;
     var lane = this.board.lane;
     this.fxLabel(lane.cx - 20, lane.floorY - 90, '力气太小 退' + (m.bet || 1) + '颗', { size: 24, color: '#fff8ea', life: 1.1 });
@@ -1510,7 +1610,7 @@
 
     /* 演示和每日挑战的整套玩法都按固定步长推进,不只是 world.step。
      * 球龄、卡球解救、捕获和结束计时也因此与渲染帧分割无关。
-     * 普通模式仍按原来的真实 dt 更新,不改变手感。 */
+     * 普通局输入和计时跟随真实 dt,物理时钟由 World 统一处理。 */
     var fixedPlay = this.runIsDemo || this.mode === 'daily';
     var playSteps = 1;
     if (fixedPlay) {
@@ -1532,13 +1632,25 @@
     var i;
 
     /* update() 已决定本步使用固定 DEMO_DT 还是普通模式的真实 dt。 */
-    if (this.charging && this.world.balls.length === 0 && this.launcherCool <= 0) {
+    if (this.charging && this._dragPower == null && this.world.balls.length === 0 && this.launcherCool <= 0) {
       this.chargeT += dt;
     }
     this.launcherCool -= dt;
     this.launcherPulse = Math.max(0, this.launcherPulse - dt * 4);
 
-    this.world.step(dt, 12);
+    /* 回弹和飞行共用本帧时间,只用触珠后剩下的时间推进弹道。
+     * 回弹中的球占用发射道,不能连发、换倍率或借机重新拨球。 */
+    var frameTime = dt;
+    if (this._strike) {
+      var strike = this._strike;
+      strike.time += dt;
+      dt = Math.max(0, strike.time - CFG.launcher.returnTime);
+      if (strike.time >= CFG.launcher.returnTime - 1e-9) {
+        this._strike = null;
+        this.strikeBall(strike.ball, strike.params);
+      }
+    }
+    if (dt > 0) this.world.step(dt);
 
     var balls = this.world.balls;
     var alive = 0;
@@ -1546,15 +1658,11 @@
       var m = balls[i];
       if (m.dead) continue;
       alive++;
+      if (dt === 0) continue;
 
       m.age += dt;
       m.wallSndT -= dt;
-      /* 滚动自转:按纯滚动近似 ω ≈ v/r(球心速度除以半径)换算角速度,
-         乘 0.9 的系数让纹路转得到位又不过快。竖直分量给较小权重,
-         使弹珠自由下落时也有轻微转动,不会看着像"平移的贴图"。 */
-      m.spin = (m.spin || 0) + ((m.vx * 0.62 + m.vy * 0.16) / Math.max(6, m.r)) * dt;
-      /* 对整圈取模,避免长时间对局后数值无限增长(保持有效精度) */
-      if (m.spin > U.TAU || m.spin < -U.TAU) m.spin = m.spin % U.TAU;
+      m.pegSndT -= dt;
 
       /* 拖尾(复用槽位对象避免高频分配) */
       m.trailT -= dt;
@@ -1591,7 +1699,7 @@
       var speed = Math.sqrt(m.vx * m.vx + m.vy * m.vy);
 
       /* 弹道内滚回检测 */
-      if (m.x > b.lane.x0 - 5 && m.y > b.lane.floorY - 190) {
+      if (m.x > b.lane.x0 - 5 && m.y > b.lane.spawn.y - 6) {
         if (speed < CFG.launcher.refundSlow) m.refundT = (m.refundT || 0) + dt;
         else m.refundT = 0;
         if (m.refundT > CFG.launcher.refundTime) { this.refund(m); continue; }
@@ -1620,6 +1728,7 @@
       }
     }
 
+    dt = frameTime;
     for (i = 0; i < b.pegs.length; i++) b.pegs[i].flash = Math.max(0, b.pegs[i].flash - dt * 3.5);
     for (i = 0; i < b.bumpers.length; i++) {
       b.bumpers[i].pulse = Math.max(0, b.bumpers[i].pulse - dt * 3);

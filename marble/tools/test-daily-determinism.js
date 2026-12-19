@@ -137,7 +137,11 @@ function fly(H, hz) {
     const frames = Math.round(seconds * hz);
     for (let i = 0; i < frames; i++) g.update(1 / hz);
     g.handleKey({ action: 'charge', down: false });
+    /* 松手到触珠前球由托珠口支撑。比较的是撞击后的真实初速。 */
+    const framesToImpact = Math.round(hz * h.sb.MG.config.launcher.returnTime);
+    for (let i = 0; i < framesToImpact; i++) g.update(1 / hz);
     const ball = g.world.balls[0];
+    ok(ball && ball.vy < 0, 'F: 杆头回位后球应获得向上的初速');
     return ball ? { x: ball.x, y: ball.y, vx: ball.vx, vy: ball.vy, launched: g.launched } : null;
   }
   for (const seconds of [0.1, 0.3]) {

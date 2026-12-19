@@ -61,13 +61,14 @@
   function synth(name, o) {
     o = o || {};
     var p = o.pitch || 1;
+    var v = o.vol != null ? o.vol : 1;
     switch (name) {
       case 'peg':
-        tone({ f: 640 * p, f2: 1100 * p, dur: 0.07, type: 'triangle', vol: 0.22 });
+        tone({ f: 640 * p, f2: 1100 * p, dur: 0.07, type: 'triangle', vol: 0.22 * v });
         break;
       case 'bumper':
-        tone({ f: 300, f2: 620, dur: 0.13, type: 'square', vol: 0.14 });
-        tone({ f: 160, f2: 90, dur: 0.12, type: 'sine', vol: 0.3 });
+        tone({ f: 300 * p, f2: 620 * p, dur: 0.13, type: 'square', vol: 0.14 * v });
+        tone({ f: 160, f2: 90, dur: 0.12, type: 'sine', vol: 0.3 * v });
         break;
       case 'slot':
         tone({ f: 520, f2: 260, dur: 0.2, type: 'sine', vol: 0.35 });
@@ -83,11 +84,11 @@
         })();
         break;
       case 'launch':
-        tone({ f: 320, f2: 90, dur: 0.18, type: 'sawtooth', vol: 0.18 });
-        tone({ f: 900, f2: 1400, dur: 0.08, type: 'sine', vol: 0.12 });
+        tone({ f: 320 * p, f2: 90 * p, dur: 0.18, type: 'sawtooth', vol: 0.18 * v });
+        tone({ f: 900 * p, f2: 1400 * p, dur: 0.08, type: 'sine', vol: 0.12 * v });
         break;
       case 'click':
-        tone({ f: 660, f2: 500, dur: 0.05, type: 'square', vol: 0.16 });
+        tone({ f: 660 * p, f2: 500 * p, dur: 0.05, type: 'square', vol: 0.16 * v });
         break;
       case 'star':
         tone({ f: 880, dur: 0.09, type: 'triangle', vol: 0.22 });

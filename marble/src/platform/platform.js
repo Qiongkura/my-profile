@@ -141,6 +141,7 @@
 
     /* ---------- 前后台生命周期 & 音频打断恢复 ---------- */
     function fireHide() {
+      activePoint = null;
       for (var i = 0; i < api._hideCbs.length; i++) api._hideCbs[i]();
     }
     function fireShow(res) {
@@ -198,11 +199,44 @@
     }
 
     /* ---------- 触摸输入(统一为 CSS 像素坐标) ---------- */
-    function normTouch(e) {
-      var t = (e.touches && e.touches.length ? e.touches[0] : (e.changedTouches && e.changedTouches.length ? e.changedTouches[0] : e));
-      var x = t.clientX != null ? t.clientX : (t.pageX != null ? t.pageX : (t.x || 0));
-      var y = t.clientY != null ? t.clientY : (t.pageY != null ? t.pageY : (t.y || 0));
-      return { x: x, y: y, id: t.identifier != null ? t.identifier : 0 };
+    var activePoint = null;
+    function cancelPointer() {
+      activePoint = null;
+      api._fire('cancel');
+    }
+
+    /* 从按下到松手只认同一根手指。touchend 的 touches 是仍留在屏幕上的
+     * 手指,要用 changedTouches 判断到底是谁松开。 */
+    function pointer(type, e) {
+      if (type === 'down' ? activePoint : !activePoint) return;
+      var ending = type === 'up' || type === 'cancel';
+      var changed = e.changedTouches && e.changedTouches.length;
+      var list = changed ? e.changedTouches : (!ending && e.touches);
+      var t = e, id;
+      /* 部分宿主 touchend 只提供剩余触点。主手指尚在就继续蓄力。 */
+      if (type === 'up' && !changed && e.touches) {
+        for (var j = 0; j < e.touches.length; j++) {
+          if ((e.touches[j].identifier || 0) === activePoint.id) return;
+        }
+      }
+      if (list && list.length) {
+        for (var i = 0; i < list.length; i++) {
+          t = list[i];
+          id = t.identifier != null ? t.identifier : 0;
+          if (!activePoint || activePoint.id === id) break;
+        }
+        if (i === list.length) return;
+      } else {
+        id = e.pointerId != null ? e.pointerId : (activePoint ? activePoint.id : 0);
+        if (activePoint && activePoint.id !== id) return;
+      }
+      if (type === 'cancel') { cancelPointer(); return; }
+      var x = t.clientX != null ? t.clientX : (t.pageX != null ? t.pageX : t.x);
+      var y = t.clientY != null ? t.clientY : (t.pageY != null ? t.pageY : t.y);
+      var pt = x != null && y != null ? { x: x, y: y, id: id } : activePoint;
+      if (!pt) return;
+      activePoint = ending ? null : pt;
+      api._fire(type, pt);
     }
 
     /* ---------- 分包加载 ---------- */
@@ -218,28 +252,36 @@
     };
 
     if (isMinigame) {
-      sys.onTouchStart(function (e) { api._fire('down', normTouch(e)); });
-      sys.onTouchMove(function (e) { api._fire('move', normTouch(e)); });
-      sys.onTouchEnd(function (e) { api._fire('up', normTouch(e)); });
-      sys.onTouchCancel && sys.onTouchCancel(function (e) { api._fire('up', normTouch(e)); });
+      sys.onTouchStart(function (e) { pointer('down', e); });
+      sys.onTouchMove(function (e) { pointer('move', e); });
+      sys.onTouchEnd(function (e) { pointer('up', e); });
+      sys.onTouchCancel && sys.onTouchCancel(function (e) { pointer('cancel', e || {}); });
     } else {
       var cvs = api.canvas;
       if (window.PointerEvent) {
-        cvs.addEventListener('pointerdown', function (e) { api._fire('down', { x: e.clientX, y: e.clientY, id: e.pointerId }); e.preventDefault(); });
-        cvs.addEventListener('pointermove', function (e) { if (e.pointerType === 'mouse' || e.isPrimary) api._fire('move', { x: e.clientX, y: e.clientY, id: e.pointerId }); });
-        cvs.addEventListener('pointerup', function (e) { api._fire('up', { x: e.clientX, y: e.clientY, id: e.pointerId }); e.preventDefault(); });
-        cvs.addEventListener('pointercancel', function (e) { api._fire('up', { x: e.clientX, y: e.clientY, id: e.pointerId }); });
+        cvs.addEventListener('pointerdown', function (e) {
+          if (e.isPrimary === false || e.button !== 0 || activePoint) return;
+          try { if (cvs.setPointerCapture) cvs.setPointerCapture(e.pointerId); } catch (err) { }
+          pointer('down', e);
+          e.preventDefault();
+        });
+        cvs.addEventListener('pointermove', function (e) { pointer('move', e); });
+        cvs.addEventListener('pointerup', function (e) { pointer('up', e); e.preventDefault(); });
+        cvs.addEventListener('pointercancel', function (e) { pointer('cancel', e); });
+        cvs.addEventListener('lostpointercapture', function (e) { pointer('cancel', e); });
       } else {
-        cvs.addEventListener('touchstart', function (e) { api._fire('down', normTouch(e)); e.preventDefault(); }, { passive: false });
-        cvs.addEventListener('touchmove', function (e) { api._fire('move', normTouch(e)); e.preventDefault(); }, { passive: false });
-        cvs.addEventListener('touchend', function (e) { api._fire('up', normTouch(e)); e.preventDefault(); }, { passive: false });
-        cvs.addEventListener('mousedown', function (e) { api._fire('down', { x: e.clientX, y: e.clientY, id: 0 }); });
-        cvs.addEventListener('mousemove', function (e) { api._fire('move', { x: e.clientX, y: e.clientY, id: 0 }); });
-        cvs.addEventListener('mouseup', function (e) { api._fire('up', { x: e.clientX, y: e.clientY, id: 0 }); });
+        cvs.addEventListener('touchstart', function (e) { pointer('down', e); e.preventDefault(); }, { passive: false });
+        cvs.addEventListener('touchmove', function (e) { pointer('move', e); e.preventDefault(); }, { passive: false });
+        cvs.addEventListener('touchend', function (e) { pointer('up', e); e.preventDefault(); }, { passive: false });
+        cvs.addEventListener('touchcancel', function (e) { pointer('cancel', e); });
+        cvs.addEventListener('mousedown', function (e) { if (e.button === 0) pointer('down', e); });
+        window.addEventListener('mousemove', function (e) { pointer('move', e); });
+        window.addEventListener('mouseup', function (e) { pointer('up', e); });
       }
+      window.addEventListener('blur', cancelPointer);
       document.addEventListener('touchmove', function (e) { e.preventDefault(); }, { passive: false });
 
-      /* 浏览器键盘快捷键: 空格/↑/回车蓄力发射, 1~5选档, P/Esc暂停, M静音 */
+      /* 浏览器键盘快捷键: 空格/↑/回车蓄力发射, ←/→拨球, 1~5选档, P/Esc暂停, M静音 */
       function emitKey(ev, isDown) {
         var tag = ev.target && ev.target.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA') return;
@@ -250,6 +292,9 @@
           if (isDown && ev.repeat) return;
           msg = { action: 'charge', down: isDown, code: code || key };
           ev.preventDefault();
+        } else if (!ev.altKey && !ev.ctrlKey && !ev.metaKey && /^(ArrowLeft|ArrowRight)$/.test(code || key)) {
+          ev.preventDefault();
+          if (isDown && !ev.repeat) msg = { action: 'nudge', direction: (code || key) === 'ArrowLeft' ? -1 : 1 };
         } else if (isDown && !ev.repeat) {
           if (/^Digit[1-5]$/.test(code)) {
             msg = { action: 'tier', index: parseInt(code.charAt(5), 10) - 1 };
@@ -273,7 +318,7 @@
 
     api.volume = 0.8;
 
-    api._handlers = { down: [], move: [], up: [] };
+    api._handlers = { down: [], move: [], up: [], cancel: [] };
     api.onTouch = function (type, cb) { api._handlers[type].push(cb); };
     api._fire = function (type, pt) {
       var hs = api._handlers[type];

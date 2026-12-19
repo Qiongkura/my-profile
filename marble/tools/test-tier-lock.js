@@ -5,10 +5,12 @@
  *   1) selectTier() 不检查场上是否有球在飞
  *   2) selectTier() 每次都调 applyLit() 重新随机亮灯,等于零成本无限刷新
  *
- * 本测试锁死这三条不变式:
+ * 本测试验证以下行为:
  *   A. 有球在飞时 selectTier() 不改变档位
  *   B. 反复切档不改变亮灯"位置"(只能改亮几个)
  *   C. 切档后亮灯数量等于当前档位的 lit
+ *   D. 同一发内亮灯顺序固定
+ *   E. 两排倍率键的触摸区和右侧长拉杆互不干扰
  *
  * 用法: node tools/test-tier-lock.js [dist目录]
  */
@@ -144,10 +146,54 @@ const set1 = litSet(g);
 ok(set1.length === 1 && set5.indexOf(set1[0]) >= 0,
   'D: ×6 的亮灯应是 ×2 亮灯集合的子集(5=' + set5.join(',') + ' 1=' + set1.join(',') + ')');
 
+/* ---- E. 从渲染器实际注册的按钮测试两行排布、换档和下拉 ---- */
+{
+  const { g: game } = boot();
+  const point = (x, y) => ({
+    x: game.view.offX + x * game.view.scale, y: game.view.offY + y * game.view.scale
+  });
+  function tap(btn) {
+    const p = point(btn.x + btn.w / 2, btn.y + btn.h / 2);
+    game.handleDown(p);
+    game.handleUp(p);
+  }
+  for (const daily of [false, true]) {
+    if (daily) game.startDaily(); else game.startGame();
+    game.render();
+    const lane = game.board.lane, r = lane.plunger;
+    const buttons = game._tierCbs.map(cb => game.frameButtons.find(b => b.cb === cb));
+    ok(buttons.length === 5 && buttons.every(Boolean), 'E: 应显示五个倍率键');
+    if (!buttons.every(Boolean)) continue;
+    const [a, b, c, d, e] = buttons;
+    ok(a.y === b.y && b.y === c.y && d.y === e.y && a.y + a.h <= d.y, 'E: 应为上三下二');
+    ok(a.x + a.w <= b.x && b.x + b.w <= c.x && d.x + d.w <= e.x, 'E: 换档热区不能重叠');
+    ok(buttons.every(btn => btn.x > game._bar.x + game._bar.w && btn.x + btn.w <= lane.cx - 48),
+      'E: 倍率键不得挤入力度条或拉杆触摸区');
+    for (const i of [1, 2, 3, 4, 0]) {
+      tap(buttons[i]);
+      ok(game.selIdx === i && !game.launched && !game.charging, 'E: 点击第 ' + (i + 1) + ' 档应只换档');
+    }
+    tap({ x: a.x, y: a.y + a.h, w: e.x + e.w - a.x, h: d.y - a.y - a.h });
+    tap({ x: a.x + a.w, y: a.y, w: b.x - a.x - a.w, h: a.h });
+    ok(game.selIdx === 0 && !game.launched && !game.charging, 'E: 行列缝隙不能误发或切档');
+    game.bank = 1;
+    game.render();
+    tap(e);
+    ok(game.selIdx === 0 && !game.launched, 'E: 点击灰色倍率键不应触发发射');
+    game.bank = 10;
+    game.render();
+    game.handleDown(point(lane.cx, r.gripY));
+    game.handleMove(point(e.x + e.w / 2, e.y + e.h / 2));
+    game.handleUp(point(lane.cx, r.gripY + r.stroke + 1));
+    ok(game.selIdx === 0 && game.launched === 1 && game.bank === 9, 'E: 下拉途中经过倍率键不应切档');
+    ok(game.plungerOffset() === r.stroke, 'E: 握把应能到达满行程');
+  }
+}
+
 if (fails.length) {
   console.error('✗ 倍率漏洞测试失败 ' + fails.length + ' 项:');
   for (const f of fails) console.error('   - ' + f);
   process.exit(1);
 }
 console.log('✓ 倍率漏洞回归测试全部通过');
-console.log('  A 飞行中禁止切档 / B 切档不改亮灯位置 / C 亮灯数匹配档位 / D 亮灯顺序固定');
+console.log('  A 飞行中禁止切档 / B 切档不改亮灯位置 / C 亮灯数匹配档位 / D 亮灯顺序固定 / E 双排倍率键与拉杆');

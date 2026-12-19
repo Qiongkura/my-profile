@@ -14,6 +14,12 @@
     this.skin = skin || 0;
     this.style = null;
     this.spin = 0;
+    this.roll = 0;
+    this.bumperCd = 0;
+    this.hitPin = false;
+    this.nudges = 0;
+    this.nudgeReady = true;
+    this.lastNudge = -1;
     this.bet = 1;
     this.mult = 2;
     this.dead = false;
@@ -22,8 +28,9 @@
     this.stuckTotal = 0;
     this.rescueCd = 0;
     this.rescues = 0;
-    this.nudgeCd = 0;
+    this.balanceCd = 0;
     this.wallSndT = 0;
+    this.pegSndT = 0;
     this.trail = [];
     this.trailT = 0;
     /* 轨迹录制:扁平的 [x0,y0,x1,y1,...],只在需要回放的球上开启。

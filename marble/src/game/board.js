@@ -27,7 +27,15 @@
 
     /* ---- 右侧弹道底部与场地底线齐平 ---- */
     var laneFloorY = floorY;
-    var spawn = { x: laneCx, y: laneFloorY - 42 };
+    /* 待发珠与洞口中心同高。先固定发射点,再向下排布杆头、握把和弹簧。 */
+    var holeY = floorY - 26;
+    var spawn = { x: laneCx, y: holeY };
+    var tipY = spawn.y + CFG.ballR;
+    /* 导套靠近操作台底边。只向下延长行程,杆头归位和触珠点不变。 */
+    var plunger = { stroke: CFG.launcher.stroke, tipY: tipY, gripY: tipY + 10, guideY: H - 26 };
+    /* 两侧托珠唇的圆角与待发珠相切。滚回的珠子会顺着两侧圆角落回正中。 */
+    var seatX = 13, seatR = 2, reach = CFG.ballR + seatR;
+    var seatY = spawn.y + Math.sqrt(reach * reach - seatX * seatX);
 
     /* ---- 底部洞口(13 个,无分数) ---- */
     var n = CFG.pockets.count;
@@ -123,7 +131,11 @@
       { x1: rightWallCx, y1: ceilingY, x2: rightWallCx, y2: laneFloorY, half: 7, e: 0.4, kind: 'wall' },
       { x1: cornerL.cx, y1: ceilingY, x2: cornerR2.cx, y2: ceilingY, half: 7, e: 0.05, kind: 'wall' },
       { x1: laneX0, y1: L.laneTop, x2: laneX0, y2: laneFloorY, half: 8, e: 0.05, kind: 'wall' },
-      { x1: fieldX0, y1: floorY, x2: W - 15, y2: floorY, half: 8, e: 0.2, kind: 'wall' }
+      { x1: fieldX0, y1: floorY, x2: W - 15, y2: floorY, half: 8, e: 0.2, kind: 'wall' },
+      { x1: laneX0, y1: seatY, x2: laneCx - seatX, y2: seatY, half: seatR, e: 0.15, friction: 0.94, kind: 'seat' },
+      { x1: laneCx + seatX, y1: seatY, x2: laneX1, y2: seatY, half: seatR, e: 0.15, friction: 0.94, kind: 'seat' },
+      /* 飞行只在撞头回位后开始。滚回的珠子还会碰到两个圆角之间的止挡面。 */
+      { x1: laneCx - 9, y1: tipY + 2, x2: laneCx + 9, y2: tipY + 2, half: 2, e: 0.1, kind: 'seat' }
     ];
     var arcTL = arcSegs(cornerL.cx, cornerL.cy, R, -Math.PI / 2, -Math.PI, 12);
     arcTL.forEach(function (sg) { sg.e = 0.45; sg.kind = 'wall'; });
@@ -182,18 +194,19 @@
     for (var la2 = -Math.PI + 0.4; la2 < -Math.PI / 2 - 0.1; la2 += Math.PI / 9) leds.push({ x: cornerL.cx + Math.cos(la2) * (R - 10), y: cornerL.cy + Math.sin(la2) * (R - 10) });
     for (var li = 0; li < leds.length; li++) leds[li].color = (li % 2 === 0) ? 'red' : 'green';
 
-    /* 40% 临界速度:按"出生点到顶轨"的爬升高度计算 */
-    var climb = spawn.y - ceilingY;
-    var crestSpeed = Math.sqrt(2 * CFG.gravity * climb + 550 * 550);
+    /* 绿线对应进入圆弧时仍有约 580 的速度。按爬升距离补偿线性阻力
+     * 的一阶损失,避免长屏上过不了弯、短屏上过早出轨。 */
+    var climb = spawn.y - cornerR2.cy;
+    var crestSpeed = Math.sqrt(2 * CFG.gravity * climb + 580 * 580) + (2 / 3) * CFG.airDrag * climb;
 
     return {
       W: W, H: H,
       crestSpeed: crestSpeed,
       backH: backH, panelH: panelH,
       fieldX0: fieldX0, fieldRight: fieldRight, floorY: floorY,
-      lane: { x0: laneX0, x1: laneX1, cx: laneCx, top: L.laneTop, floorY: laneFloorY, spawn: spawn },
+      lane: { x0: laneX0, x1: laneX1, cx: laneCx, top: L.laneTop, floorY: laneFloorY, spawn: spawn, plunger: plunger },
       pegs: pegs, bumpers: bumpers,
-      holes: holes, pw: pw, capY: capY, holeN: n, innerX0: innerX0,
+      holes: holes, holeY: holeY, pw: pw, capY: capY, holeN: n, innerX0: innerX0,
       dividers: dividers, walls: walls,
       ceilingY: ceilingY, cornerL: cornerL, cornerR: cornerR2,
       borderLeds: leds

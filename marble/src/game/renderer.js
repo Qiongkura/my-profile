@@ -7,6 +7,8 @@
   var CFG = MG.config;
   var U = MG.util;
   var C = CFG.colors;
+  var TIER_CENTER = 500, TIER_WIDTH = 298;
+  function ignoreTierTap() {}
 
   function buildBg(game) {
     var p = game.platform;
@@ -281,7 +283,7 @@
     for (var hi = 0; hi < b.holes.length; hi++) {
       var hk = b.holes[hi];
       ctx.beginPath();
-      ctx.ellipse(hk.cx, b.floorY - 26, b.pw * 0.5 - 6, 14, 0, 0, U.TAU);
+      ctx.ellipse(hk.cx, b.holeY, b.pw * 0.5 - 6, 14, 0, 0, U.TAU);
       ctx.fillStyle = C.holeDark;
       ctx.fill();
       ctx.strokeStyle = C.holeStroke;
@@ -400,10 +402,10 @@
     ctx.textAlign = 'center';
     ui.font(ctx, 20);
     ctx.fillStyle = C.panelText;
-    ctx.fillText('投入弹珠(选倍率)', 536, panelY + 40);
+    ctx.fillText('投入弹珠(选倍率)', TIER_CENTER, panelY + 40);
     ui.font(ctx, 16, false);
     ctx.fillStyle = C.dim;
-    ctx.fillText('投入越多 · 倍率越高 · 亮灯越少', 536, panelY + 148);
+    ctx.fillText('投入越多 · 倍率越高 · 亮灯越少', TIER_CENTER, panelY + 183);
 
     ctx.textAlign = 'center';
     ui.font(ctx, 11, false);
@@ -415,6 +417,92 @@
     ctx.fillText('按住蓄力 · 松手弹珠', game._go.x, panelY + b.panelH - 20);
 
     game.bg = off;
+    if (game.round > 0) cachePlunger(game, s);
+  }
+
+  /* 静止时只贴一张小图。沿用主画布的像素边界,避免开始拖动时跳半个像素。 */
+  function cachePlunger(game, s) {
+    var p = game.platform, lane = game.board.lane, rod = lane.plunger;
+    var ox = game.view.offX * p.dpr, oy = game.view.offY * p.dpr;
+    var x = Math.floor(ox + (lane.cx - 22) * s), y = Math.floor(oy + (rod.tipY - 8) * s);
+    var w = Math.ceil(ox + (lane.cx + 22) * s) - x;
+    var h = Math.ceil(oy + (rod.guideY + 6) * s) - y;
+    try {
+      var cvs = game._plungerRest ? game._plungerRest.cvs : p.createOffscreen(w, h);
+      if (cvs.width !== w || cvs.height !== h) { cvs.width = w; cvs.height = h; }
+      var ctx = cvs.getContext('2d');
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      ctx.setTransform(s, 0, 0, s, ox - x, oy - y);
+      drawPlunger(ctx, lane, 0);
+      game._plungerRest = { cvs: cvs, x: (x - ox) / s, y: (y - oy) / s, w: w / s, h: h / s };
+    } catch (e) { game._plungerRest = null; }
+  }
+
+  /* 握把直接连着撞头,沿倍率键右侧下拉。压簧下端固定在操作台底部。 */
+  function drawPlunger(ctx, lane, pull) {
+    var rod = lane.plunger, tip = rod.tipY + pull, grip = rod.gripY + pull;
+    var turns = 12, guide = rod.guideY, top = grip + 8, pitch = (guide - top) / turns;
+    var rr = MG.ui.rr, i, y;
+    ctx.save();
+    ctx.translate(lane.cx, 0);
+    ctx.lineCap = 'round';
+
+    /* 顺着原发射道收口,不让操作台的横线从弹簧中间穿过。 */
+    ctx.beginPath();
+    ctx.moveTo(-22, rod.tipY);
+    ctx.lineTo(22, rod.tipY);
+    ctx.lineTo(22, guide - 7);
+    ctx.quadraticCurveTo(22, guide + 6, 9, guide + 6);
+    ctx.lineTo(-9, guide + 6);
+    ctx.quadraticCurveTo(-22, guide + 6, -22, guide - 7);
+    ctx.closePath();
+    ctx.fillStyle = C.fieldBot;
+    ctx.fill();
+    ctx.fillStyle = C.laneSlot;
+    ctx.fill();
+
+    /* 托珠口留在原位,只让中间的撞头随握把滑动。 */
+    ctx.fillStyle = C.dim;
+    for (i = -1; i <= 1; i += 2) {
+      rr(ctx, 16 * i - 5, rod.tipY - 6, 10, 5, 2.5);
+      ctx.fill();
+    }
+    /* 同一根钢丝绕过中轴,背面用浅色。 */
+    for (var side = 0; side < 2; side++) {
+      if (side === 1) {
+        ctx.globalAlpha = 0.6;
+        ctx.fillStyle = C.dim;
+        ctx.fillRect(-2.5, top, 5, guide - top);
+      }
+      var x = side ? 11 : -11;
+      ctx.beginPath();
+      for (i = 0; i < turns; i++) {
+        y = top + (i + side * 0.5) * pitch;
+        ctx.moveTo(x, y);
+        ctx.bezierCurveTo(x, y + pitch * 0.16, -x, y + pitch * 0.34, -x, y + pitch / 2);
+      }
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = C.panelText;
+      ctx.globalAlpha = side ? 0.62 : 0.22;
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = C.dim;
+    rr(ctx, -14, guide - 2, 28, 5, 2.5);
+    ctx.fill();
+    ctx.fillStyle = C.selBg;
+    rr(ctx, -9, tip, 18, 6, 3);
+    ctx.fill();
+    rr(ctx, -20, grip - 8, 40, 17, 8.5);
+    ctx.fill();
+    ctx.strokeStyle = C.selSub;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(-9, grip + 0.5);
+    ctx.lineTo(9, grip + 0.5);
+    ctx.stroke();
+    ctx.restore();
   }
 
   function renderPlay(game) {
@@ -508,11 +596,13 @@
 
     /* ---- 弹道箭头 ---- */
     var gap = 90;
+    var showRod = isPlay || game.state === 'pause';
     var anim = (t * 170) % gap;
     ctx.fillStyle = C.laneArrow;
     for (i = 0; i < 5; i++) {
       var ay = b.lane.floorY - 60 - i * gap + anim;
       if (ay < b.lane.top + 30 || ay > b.lane.floorY - 20) continue;
+      if (showRod && ay > b.lane.spawn.y - CFG.ballR - 14) continue;
       ctx.beginPath();
       ctx.moveTo(b.lane.cx - 9, ay + 11);
       ctx.lineTo(b.lane.cx, ay - 9);
@@ -543,12 +633,18 @@
       }
     }
 
+    if (showRod) {
+      var rest = game._plungerRest, pull = game.plungerOffset();
+      if (rest && pull === 0) ctx.drawImage(rest.cvs, rest.x, rest.y, rest.w, rest.h);
+      else drawPlunger(ctx, b.lane, pull);
+    }
+
     /* ---- 拉杆闪亮(发射瞬间) ---- */
     if (game.launcherPulse > 0) {
       ctx.save();
       ctx.globalAlpha = game.launcherPulse * 0.55;
       ctx.beginPath();
-      ctx.arc(b.lane.cx, b.lane.floorY - 30, 19, 0, U.TAU);
+      ctx.arc(b.lane.cx, b.lane.plunger.tipY, 19, 0, U.TAU);
       ctx.fillStyle = C.pulseColor;
       ctx.fill();
       ctx.restore();
@@ -636,13 +732,13 @@
       var hk = b.holes[i];
       if (hk.lit) {
         var pulse2 = 0.5 + 0.5 * Math.sin(t * 3.4 + i);
-        ui.drawGlow(ctx, hk.cx, b.floorY - 26, holeRx + 14 + pulse2 * 6, 26 + pulse2 * 5, C.holeLit, 0.7 + pulse2 * 0.25, p);
+        ui.drawGlow(ctx, hk.cx, b.holeY, holeRx + 14 + pulse2 * 6, 26 + pulse2 * 5, C.holeLit, 0.7 + pulse2 * 0.25, p);
         ctx.beginPath();
-        ctx.ellipse(hk.cx, b.floorY - 26, holeRx, 14, 0, 0, U.TAU);
+        ctx.ellipse(hk.cx, b.holeY, holeRx, 14, 0, 0, U.TAU);
         ctx.fillStyle = C.holeLit;
         ctx.fill();
         ctx.beginPath();
-        ctx.ellipse(hk.cx, b.floorY - 26, holeRx * 0.45, 5.5, 0, 0, U.TAU);
+        ctx.ellipse(hk.cx, b.holeY, holeRx * 0.45, 5.5, 0, 0, U.TAU);
         ctx.fillStyle = '#ffd9c9';
         ctx.fill();
       }
@@ -650,7 +746,7 @@
         ctx.globalAlpha = hk.flash * 0.85;
         ctx.fillStyle = '#ffffff';
         ctx.beginPath();
-        ctx.ellipse(hk.cx, b.floorY - 26, holeRx, 14, 0, 0, U.TAU);
+        ctx.ellipse(hk.cx, b.holeY, holeRx, 14, 0, 0, U.TAU);
         ctx.fill();
         ctx.globalAlpha = 1;
       }
@@ -659,6 +755,11 @@
     /* ---- 玻璃弹珠 ---- */
     var tints = C.marbleTints;
     var balls = game.world.balls;
+    if (showRod && !balls.length && game.bank >= game.tier().cost &&
+        (game.dailyShots < 0 || game.launched < game.dailyShots)) {
+      var ready = game.loadedBall();
+      ui.drawMarble(ctx, ready.x, ready.y, ready.r, ready.style ? ready.style.color : tints[ready.skin], game, ready.spin, ready.style);
+    }
     for (i = 0; i < balls.length; i++) {
       var m = balls[i];
       if (m.dead) continue;
@@ -687,12 +788,20 @@
     }
 
     /* ---- 操作台动态:档位按钮 / GO / 力度条 / 托盘 ---- */
-    var cw = 70, ch = 64, gap2 = 5;
-    var cx0 = 536 - (CFG.tiers.length * (cw + gap2) - gap2) / 2;
+    /* 两行倍率键左右对齐,按钮和触摸范围使用同一组坐标。 */
+    var ch = 50, gap2 = 8, cols = 3;
+    var cx0 = TIER_CENTER - TIER_WIDTH / 2, cy0 = H - b.panelH + 60;
+    /* 按钮按注册逆序命中。先垫一层覆盖整组,空隙和灰色档位不触发轻弹。 */
+    if (isPlay) {
+      var rows = Math.ceil(CFG.tiers.length / cols);
+      game.frameButtons.push({ x: cx0, y: cy0, w: TIER_WIDTH, h: rows * (ch + gap2) - gap2, cb: ignoreTierTap });
+    }
     for (i = 0; i < CFG.tiers.length; i++) {
       var tp = CFG.tiers[i];
-      var cx = cx0 + i * (cw + gap2);
-      var cy = H - b.panelH + 62;
+      var row = Math.floor(i / cols), count = Math.min(cols, CFG.tiers.length - row * cols);
+      var cw = (TIER_WIDTH - gap2 * (count - 1)) / count;
+      var cx = cx0 + (i % cols) * (cw + gap2);
+      var cy = cy0 + row * (ch + gap2);
       var disabled = tp.cost > game.bank;
       var selected = !disabled && (i === game.selIdx);
       ui.rr(ctx, cx, cy, cw, ch, 14);
@@ -713,17 +822,20 @@
       ctx.textBaseline = 'middle';
       ui.font(ctx, 17, false);
       ctx.fillStyle = selected ? C.selSub : (disabled ? C.pillDisText : C.dim);
-      ctx.fillText(tp.cost + '颗', cx + cw / 2, cy + 18);
+      ctx.fillText(tp.cost + '颗', cx + cw / 2 - 21, cy + ch / 2 + 1);
       ui.font(ctx, 26);
       ctx.fillStyle = selected ? '#ffffff' : (disabled ? C.pillDisText : C.pillText);
-      ctx.fillText('×' + tp.mult, cx + cw / 2, cy + 44);
+      ctx.fillText('×' + tp.mult, cx + cw / 2 + 17, cy + ch / 2 + 1);
       if (isPlay && !disabled) {
         game.frameButtons.push({ x: cx, y: cy, w: cw, h: ch, cb: game._tierCbs[i] });
       }
     }
 
     var power = game.charging ? game.chargePower() : 0;
-    var pc = power < CFG.launcher.crestPower ? C.pow1 : (power < 0.8 ? C.pow2 : C.pow3);
+    /* 消除坐标换算的浮点尾差。下拉时配色、亮线与读数一致,填充高度仍连续变化。 */
+    var percent = game.charging && game._dragPower != null ? Math.floor(power * 100 + 1e-8) : null;
+    var level = percent == null ? power : percent / 100;
+    var pc = level < CFG.launcher.crestPower ? C.pow1 : (level < 0.8 ? C.pow2 : C.pow3);
     var bar = game._bar;
 
     if (power > 0.01) {
@@ -734,7 +846,7 @@
     }
     /* 蓄力越过 40% 临界线时亮起提示线 */
     if (game.charging && game._barCrestY) {
-      var over = power >= CFG.launcher.crestPower;
+      var over = level >= CFG.launcher.crestPower;
       ctx.save();
       ctx.strokeStyle = over ? C.ledGreen : 'rgba(255,255,255,0.45)';
       ctx.lineWidth = over ? 2.5 : 1.5;
@@ -751,6 +863,23 @@
         ctx.closePath();
         ctx.fill();
       }
+      ctx.restore();
+    }
+
+    /* 读数固定在临界线稍上方,浅色和深色填充上都能看清。 */
+    if (percent != null) {
+      var label = percent + '%';
+      var pctX = bar.x + bar.w / 2, pctY = bar.y + bar.h / 2 - 8;
+      ctx.save();
+      ui.font(ctx, 20);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = C.pillBg;
+      ctx.strokeText(label, pctX, pctY);
+      ctx.fillStyle = C.panelText;
+      ctx.fillText(label, pctX, pctY);
       ctx.restore();
     }
 

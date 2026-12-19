@@ -11,6 +11,8 @@
     this.g = opts.gravity != null ? opts.gravity : 2100;
     this.maxSpeed = opts.maxSpeed != null ? opts.maxSpeed : 1500;
     this.airDrag = opts.airDrag != null ? opts.airDrag : 0.08;
+    this.hz = opts.hz || 0;
+    this._ticks = 0;
     this.balls = [];
     this.circles = [];   // {x,y,r,kind,e,boost,vx,vy,disabled}
     this.segs = [];      // {x1,y1,x2,y2,half,e,kind}
@@ -18,7 +20,10 @@
   }
 
   World.prototype.addBall = function (b) {
+    if (!this.balls.length) this._ticks = 0;
     b.vx = b.vx || 0; b.vy = b.vy || 0;
+    b.roll = b.roll || 0;
+    b.spin = b.spin || 0;
     b.dead = false;
     this.balls.push(b);
     return b;
@@ -37,13 +42,26 @@
     s._invLen2 = len2 > 0 ? 1 / len2 : 0;
     s._ux = sx / len;
     s._uy = sy / len;
+    s._left = Math.min(s.x1, s.x2) - s.half;
+    s._right = Math.max(s.x1, s.x2) + s.half;
+    s._top = Math.min(s.y1, s.y2) - s.half;
+    s._bottom = Math.max(s.y1, s.y2) + s.half;
     this.segs.push(s);
     return s;
   };
 
   World.prototype.step = function (dt, sub) {
+    if (!this.balls.length) return;
     sub = sub || 1;
     var h = dt / sub;
+    /* 球台使用固定物理时钟。只积累不足一小步的余量,不把它摊进每一帧。
+     * 未指定 hz 时保留独立 World 的 dt/sub 接口。 */
+    if (this.hz) {
+      this._ticks += dt * this.hz;
+      sub = Math.floor(this._ticks + 1e-9);
+      this._ticks -= sub;
+      h = 1 / this.hz;
+    }
     for (var i = 0; i < sub; i++) this._sub(h);
     /* 原地紧缩清理 dead 球(无死亡球时零数组分配) */
     var balls = this.balls;
@@ -60,6 +78,27 @@
     }
   };
 
+  /* roll = 角速度 × 半径。实心球的 I = 2mr²/5,消掉接触面滑移只需
+   * 2/7 的切向速度差。摩擦冲量受法向冲量限制,轻擦不会像正撞一样刹停。 */
+  function impact(b, nx, ny, vn, vt, bounce, friction) {
+    var normal = bounce - vn;
+    var limit = friction * normal;
+    var tangent = Math.max(-limit, Math.min(limit, (b.roll - vt) * (2 / 7)));
+    b.vx += nx * normal - ny * tangent;
+    b.vy += ny * normal + nx * tangent;
+    b.roll -= 2.5 * tangent;
+  }
+
+  /* 只打破球恰好静止在圆顶的平衡,沿原本要滚下的一侧给极小初速。 */
+  function unbalance(b, nx, ny, preferred) {
+    if (ny > -0.999 || Math.abs(b.vx) > 5 || Math.abs(b.vy) > 5 || b.balanceCd > 0) return;
+    var side = preferred || (Math.abs(nx) > 0.001 ? nx : b.vx);
+    var impulse = side < 0 ? -9 : 9;
+    b.vx -= ny * impulse;
+    b.vy += nx * impulse;
+    b.balanceCd = 0.35;
+  }
+
   World.prototype._sub = function (h) {
     var balls = this.balls, i, b;
     var damp = 1 - this.airDrag * h;
@@ -69,9 +108,14 @@
       if (b.dead) continue;
       b.vy += this.g * h;
       b.vx *= damp; b.vy *= damp;
-      if (b.nudgeCd > 0) b.nudgeCd -= h;
-      var sp = Math.sqrt(b.vx * b.vx + b.vy * b.vy);
-      if (sp > this.maxSpeed) { var k = this.maxSpeed / sp; b.vx *= k; b.vy *= k; }
+      b.roll *= 1 - 0.65 * h;
+      /* 擦碰发生前后的角速度不同,与位移一起按物理子步积分。 */
+      if (b.r > 0) b.spin += b.roll * h / b.r;
+      if (Math.abs(b.spin) > 2 * Math.PI) b.spin %= 2 * Math.PI;
+      if (b.bumperCd > 0) b.bumperCd -= h;
+      if (b.balanceCd > 0) b.balanceCd -= h;
+      var sp = b.vx * b.vx + b.vy * b.vy;
+      if (sp > this.maxSpeed * this.maxSpeed) { var k = this.maxSpeed / Math.sqrt(sp); b.vx *= k; b.vy *= k; }
       b.x += b.vx * h; b.y += b.vy * h;
     }
 
@@ -87,8 +131,8 @@
         var R = b.r + c.r;
         var d2 = dx * dx + dy * dy;
         if (d2 >= R * R) continue;
-        var d = Math.sqrt(d2) || 0.0001;
-        var nx = dx / d, ny = dy / d;
+        var d = Math.sqrt(d2);
+        var nx = d ? dx / d : 0, ny = d ? dy / d : -1;
         b.x = c.x + nx * R; b.y = c.y + ny * R;
 
         var mvx = c.vx || 0, mvy = c.vy || 0;
@@ -96,26 +140,19 @@
         var vn = rvx * nx + rvy * ny;
         if (vn < 0) {
           var e = c.e != null ? c.e : (c.kind === 'bumper' ? 0.35 : 0.5);
-          /* 微小撞击不反弹:防止球在钉顶微颤卡住 */
-          if (-vn < 40) e = 0;
-          rvx -= (1 + e) * vn * nx;
-          rvy -= (1 + e) * vn * ny;
-          b.vx = rvx + mvx; b.vy = rvy + mvy;
-
-          if (c.kind === 'bumper') {
-            var spN = b.vx * nx + b.vy * ny;
-            var boost = c.boost || 0;
-            if (spN < boost) { b.vx += (boost - spN) * nx; b.vy += (boost - spN) * ny; }
-            if (-vn > 60) this._emit({ type: 'bumper', x: c.x, y: c.y, ball: b, circle: c, speed: -vn });
-          } else if (c.kind === 'peg') {
-            if (-vn > 60) this._emit({ type: 'peg', x: c.x, y: c.y, ball: b, circle: c, speed: -vn });
-            /* 钉顶平衡破坏(带冷却防止夹缝加速泵) */
-            if (-vn < 120 && -vn > 25 && dy < 0 && !(b.nudgeCd > 0)) {
-              var side = c.slideDir || (dx >= 0 ? 1 : -1);
-              b.vx += side * 130;
-              b.vy += 30;
-              b.nudgeCd = 0.4;
-            }
+          var bumper = c.kind === 'bumper';
+          /* 小速度压低恢复系数,避免静止接触反复发声。弹柱冷却跟球走,
+           * 预演与真球共享的几何体上不能存影响下一次碰撞的状态。 */
+          var bounce = -vn * e * Math.min(1, Math.max(0, (-vn - 40) / 140));
+          var fired = bumper && c.boost > 0 && -vn >= 130 && !(b.bumperCd > 0);
+          if (fired) {
+            bounce = Math.max(bounce, c.boost);
+            b.bumperCd = 0.45;
+          }
+          impact(b, nx, ny, vn, rvy * nx - rvx * ny, bounce, bumper ? 0.09 : 0.055);
+          unbalance(b, nx, ny, c.slideDir);
+          if (-vn > 60 && (bumper || c.kind === 'peg')) {
+            this._emit({ type: c.kind, x: c.x, y: c.y, ball: b, circle: c, speed: -vn, fired: fired });
           }
         }
       }
@@ -154,6 +191,8 @@
       var sg = this.segs;
       for (var m = 0; m < sg.length; m++) {
         var s = sg[m];
+        if (b.x < s._left - b.r || b.x > s._right + b.r ||
+            b.y < s._top - b.r || b.y > s._bottom + b.r) continue;
         var sx = s._sx != null ? s._sx : (s.x2 - s.x1);
         var sy = s._sy != null ? s._sy : (s.y2 - s.y1);
         var invLen2 = s._invLen2 != null ? s._invLen2 : ((sx * sx + sy * sy) > 0 ? 1 / (sx * sx + sy * sy) : 0);
@@ -177,29 +216,17 @@
         var svn = b.vx * qnx + b.vy * qny;
         if (svn < 0) {
           var se = s.e != null ? s.e : 0.4;
-          b.vx -= (1 + se) * svn * qnx;
-          b.vy -= (1 + se) * svn * qny;
-          var tvx = b.vx - (b.vx * qnx + b.vy * qny) * qnx;
-          var tvy = b.vy - (b.vx * qnx + b.vy * qny) * qny;
-          var fr = s.friction != null ? s.friction : 0.995;
-          b.vx -= tvx * (1 - fr); b.vy -= tvy * (1 - fr);
+          /* 高速正撞时柜壁吸收更多能量。只衰减法向反弹,沿轨滑行不受影响。 */
+          if (s.kind === 'wall' && -svn > 1200) se *= Math.sqrt(1200 / -svn);
+          var vt = b.vy * qnx - b.vx * qny;
+          var mu = s.friction != null ? 1 - s.friction : (s.kind === 'rail' ? 0.02 : 0.035);
+          impact(b, qnx, qny, svn, vt, -svn < 40 ? 0 : -se * svn, mu);
           if (s.kind === 'wall' && -svn > 380) {
             this._emit({ type: 'wall', x: px, y: py, ball: b, speed: -svn });
           }
         }
 
-        /* 端点圆帽防栖:低速球栖在段端头圆帽上时,沿帽面切向推出去 */
-        if ((t <= 0 || t >= 1) && (b.vx * b.vx + b.vy * b.vy) < 25600 && !(b.nudgeCd > 0)) {
-          var udx = s._ux != null ? s._ux : 1;
-          var udy = s._uy != null ? s._uy : 0;
-          var capDx = b.x - px, capDy = b.y - py;
-          var side2 = (Math.abs(capDx) > 0.5 || Math.abs(capDy) > 0.5)
-            ? ((capDx * udy - capDy * udx) > 0 ? 1 : -1)
-            : -1;
-          b.vx += -qny * side2 * 120;
-          b.vy += qnx * side2 * 120;
-          b.nudgeCd = 0.35;
-        }
+        if (t <= 0 || t >= 1) unbalance(b, qnx, qny);
       }
     }
 
@@ -207,8 +234,8 @@
     for (i = 0; i < balls.length; i++) {
       b = balls[i];
       if (b.dead) continue;
-      var sp2 = Math.sqrt(b.vx * b.vx + b.vy * b.vy);
-      if (sp2 > this.maxSpeed) { var k3 = this.maxSpeed / sp2; b.vx *= k3; b.vy *= k3; }
+      var sp2 = b.vx * b.vx + b.vy * b.vy;
+      if (sp2 > this.maxSpeed * this.maxSpeed) { var k3 = this.maxSpeed / Math.sqrt(sp2); b.vx *= k3; b.vy *= k3; }
     }
   };
 
